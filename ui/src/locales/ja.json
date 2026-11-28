@@ -59,5 +59,15 @@
   "settings.mirror": "モデルミラー",
   "settings.downloadThreads": "ダウンロードスレッド数",
   "settings.saveFailed": "設定を保存できませんでした。",
-  "settings.nodeEditor": "ComfyUI 互換ノードエディターを開く"
+  "settings.nodeEditor": "ComfyUI 互換ノードエディターを開く",
+  "chat.temperature": "温度",
+  "chat.seed": "シード",
+  "chat.seedLine": "シード {{seed}}",
+  "chat.greedy": "greedy",
+  "chat.reproducible": "再現可能",
+  "chat.keep": "この版を保存",
+  "chat.kept": "保存済み {{id}}",
+  "chat.replay": "再生",
+  "chat.identical": "一致",
+  "chat.differs": "不一致"
 }

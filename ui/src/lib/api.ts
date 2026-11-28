@@ -137,20 +137,47 @@ export function viewUrl(image: HistoryImage): string {
   return `/view?${query.toString()}`;
 }
 
+export interface ChatStreamMeta {
+  seed: number | null;
+  greedy: boolean;
+}
+
+export interface KeepRecord {
+  replay_id: string;
+  model: string;
+  seed: number;
+  greedy: boolean;
+  fingerprint: string;
+  guarantee: string;
+}
+
+export interface ReplayResult {
+  replay_id: string;
+  identical: boolean;
+  text: string;
+  stored_text: string;
+  seed: number;
+  greedy: boolean;
+  fingerprint: string;
+  guarantee: string;
+}
+
 export async function streamChat(
   model: string,
   messages: ChatMessage[],
   onToken: (token: string) => void,
-): Promise<void> {
+  options?: Record<string, unknown>,
+): Promise<ChatStreamMeta> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, messages, stream: true }),
+    body: JSON.stringify({ model, messages, stream: true, options }),
   });
   if (!response.ok || !response.body) throw new Error(await response.text());
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let meta: ChatStreamMeta = { seed: null, greedy: true };
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -159,8 +186,41 @@ export async function streamChat(
     buffer = lines.pop() ?? "";
     for (const line of lines) {
       if (!line.trim()) continue;
-      const event = JSON.parse(line) as { message?: { content?: string } };
+      const event = JSON.parse(line) as {
+        message?: { content?: string };
+        done?: boolean;
+        seed?: number;
+        greedy?: boolean;
+      };
       if (event.message?.content) onToken(event.message.content);
+      // The closing message carries the reply's provenance: the seed the
+      // session drew with, and whether it sampled at all (greedy is
+      // temperature 0).
+      if (event.done && typeof event.seed === "number") {
+        meta = { seed: event.seed, greedy: event.greedy !== false };
+      }
     }
   }
+  return meta;
+}
+
+// A kept reply records the request that produced it and the text the user
+// saw; replay runs that request again and reports whether the text came back
+// identical.
+export function keepVersion(
+  model: string,
+  messages: ChatMessage[],
+  options: Record<string, unknown>,
+  text: string,
+): Promise<KeepRecord> {
+  return request<KeepRecord>("/khala/api/replay/keep", {
+    method: "POST",
+    body: JSON.stringify({ model, messages, options, text }),
+  });
+}
+
+export function replayVersion(replayId: string): Promise<ReplayResult> {
+  return request<ReplayResult>(`/khala/api/replay/${encodeURIComponent(replayId)}`, {
+    method: "POST",
+  });
 }

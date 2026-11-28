@@ -59,5 +59,15 @@
   "settings.mirror": "Model mirror",
   "settings.downloadThreads": "Download threads",
   "settings.saveFailed": "Settings could not be saved.",
-  "settings.nodeEditor": "Open the ComfyUI-compatible node editor"
+  "settings.nodeEditor": "Open the ComfyUI-compatible node editor",
+  "chat.temperature": "Temperature",
+  "chat.seed": "Seed",
+  "chat.seedLine": "seed {{seed}}",
+  "chat.greedy": "greedy",
+  "chat.reproducible": "reproducible",
+  "chat.keep": "Keep this version",
+  "chat.kept": "kept {{id}}",
+  "chat.replay": "Replay",
+  "chat.identical": "identical",
+  "chat.differs": "differs"
 }

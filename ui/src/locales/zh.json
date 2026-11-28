@@ -59,5 +59,15 @@
   "settings.mirror": "模型镜像",
   "settings.downloadThreads": "下载线程数",
   "settings.saveFailed": "设置保存失败。",
-  "settings.nodeEditor": "打开兼容 ComfyUI 的节点编辑器"
+  "settings.nodeEditor": "打开兼容 ComfyUI 的节点编辑器",
+  "chat.temperature": "温度",
+  "chat.seed": "种子",
+  "chat.seedLine": "seed {{seed}}",
+  "chat.greedy": "greedy",
+  "chat.reproducible": "可复现",
+  "chat.keep": "保留这一版",
+  "chat.kept": "已保留 {{id}}",
+  "chat.replay": "重放",
+  "chat.identical": "一致",
+  "chat.differs": "不一致"
 }
