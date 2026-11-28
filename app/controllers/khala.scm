@@ -29,6 +29,67 @@
   (member (assoc-ref (json-object-fields status) "state")
           '("done" "failed" "cancelled")))
 
+;;; ---------------------------------------------------------------------------
+;;; Kept versions and replay
+;;;
+;;; A reply is reproducible when the same model, messages, options and seed
+;;; put the session in the same state. "Keep this version" writes that request
+;;; next to the text the user saw; "Replay" runs it again through the same
+;;; Guile engine path and reports whether the text came back identical. The
+;;; fingerprint names the scope the guarantee is made in: the SonicBoom engine
+;;; commit, numerics profile, GPU/driver, tune digest and the model file's
+;;; SHA-256 (see (sonicboom serve fingerprint)).
+
+;; Kept versions live in the user's data directory, beside the rest of the
+;; per-user state; the directory is created on the first keep.
+(define (keep-dir) (string-append (config-ref config 'user_dir) "/keeps"))
+
+(define (engine-module)
+  (if (equal? (config-ref config 'engine) "sonicboom")
+      '(khala engine llm-sonicboom)
+      '(khala engine llm-fake)))
+
+(define (valid-replay-id? s)
+  (and (string? s) (<= 3 (string-length s) 80)
+       (string-every (lambda (c)
+                       (or (char-alphabetic? c) (char-numeric? c)
+                           (memv c '(#\- #\_))))
+                     s)))
+
+(define (keep-path id) (string-append (keep-dir) "/" id ".json"))
+
+;; The fingerprint id the reply was made in, or "none:local" for an engine
+;; with no model file (the fake engine).
+(define (fingerprint-id model)
+  (catch #t
+    (lambda ()
+      (let* ((engine (resolve-interface '(khala engine llm-sonicboom)))
+             (path ((module-ref engine 'engine-model-path) model))
+             (fingerprint (resolve-interface '(sonicboom serve fingerprint))))
+        (or (and path
+                 (assoc-ref ((module-ref fingerprint 'fingerprint-for-model)
+                             model path)
+                            "id"))
+            "none:local")))
+    (lambda _ "none:local")))
+
+(define (keep-record id model messages options text seed greedy fingerprint)
+  `(("replay_id" . ,id) ("time" . ,(car (gettimeofday)))
+    ("model" . ,model) ("seed" . ,seed) ("greedy" . ,(if greedy #t #f))
+    ("fingerprint" . ,fingerprint) ("params" . ,options)
+    ("messages" . ,messages) ("text" . ,text)))
+
+(define (keep-load id)
+  (and (valid-replay-id? id) (file-exists? (keep-path id))
+       (catch #t
+         (lambda ()
+           (call-with-input-file (keep-path id)
+             (lambda (port) (json-string->scm (get-string-all port)))))
+         (lambda _ #f))))
+
+(define (record-ref rec key)
+  (and (list? rec) (assoc-ref rec key)))
+
 (define config (load-config))
 
 (define (asset-type path)
@@ -160,6 +221,95 @@
                (obj (cons "error"
                           (format #f "prompt enhancement failed: ~a ~s" key args)))
                502))))))
+(post "/khala/api/replay/keep"
+      (lambda (rc)
+        (let* ((body (body-json rc))
+               (model (assoc-ref body "model"))
+               (messages (assoc-ref body "messages"))
+               ;; A request body arriving without "options" is an absent
+               ;; object; every option then keeps its default.
+               (options (let ((o (assoc-ref body "options")))
+                          (if (list? o) o '())))
+               (text (assoc-ref body "text")))
+          (if (not (and (string? model)
+                        (or (list? messages) (vector? messages))
+                        (string? text)))
+              (reply-json (obj (cons "error"
+                                     "model, messages and text are required"))
+                          400)
+              (let* ((temperature (or (assoc-ref options "temperature") 0.0))
+                     (greedy (not (and (number? temperature) (> temperature 0))))
+                     (seed (or (assoc-ref options "seed") 0))
+                     (id (format #f "rp-~16,'0x~16,'0x"
+                                 (random (expt 2 64) (random-state-from-platform))
+                                 (random (expt 2 64))))
+                     (fingerprint (fingerprint-id model)))
+                (unless (file-exists? (keep-dir))
+                  (unless (zero? (system* "mkdir" "-p" (keep-dir)))
+                    (error "cannot create the keep store" (keep-dir))))
+                (call-with-output-file (keep-path id)
+                  (lambda (port)
+                    ;; json-encode writes a plain alist as an array:
+                    ;; normalize turns every object into a json-object first.
+                    (display (json-encode
+                              (json-normalize
+                               (keep-record id model messages options text
+                                            seed greedy fingerprint)))
+                             port)
+                    (newline port)))
+                (reply-json
+                 (make-json-object
+                  (list (cons "replay_id" id)
+                        (cons "model" model)
+                        (cons "seed" seed)
+                        (cons "greedy" greedy)
+                        (cons "fingerprint" fingerprint)
+                        (cons "guarantee" "bit-identical")))))))))
+(post "/khala/api/replay/:id"
+      (lambda (rc)
+        (let ((id (params rc "id")))
+          (let ((record (keep-load id)))
+            (if (not record)
+                (reply-json (obj (cons "error" "replay not found")) 404)
+                (catch #t
+                  (lambda ()
+                    (let* ((model (record-ref record "model"))
+                           (stored (record-ref record "text"))
+                           (stored-fingerprint (record-ref record "fingerprint"))
+                           (options (or (record-ref record "params") '()))
+                           (chat (module-ref (resolve-interface (engine-module))
+                                             'engine-chat))
+                           (result (chat model (record-ref record "messages")
+                                         options))
+                           (text (assoc-ref result 'text))
+                           (seed-entry (assoc 'seed result))
+                           (greedy-entry (assoc 'greedy result))
+                           (fingerprint (fingerprint-id model))
+                           (guarantee
+                            (if (equal? fingerprint stored-fingerprint)
+                                "bit-identical"
+                                "fingerprint-mismatch")))
+                      (reply-json
+                       (make-json-object
+                        (list (cons "replay_id" id)
+                              (cons "identical" (equal? text stored))
+                              (cons "text" text)
+                              (cons "stored_text" stored)
+                              (cons "seed"
+                                    (if seed-entry
+                                        (cdr seed-entry)
+                                        (or (record-ref record "seed") 0)))
+                              (cons "greedy"
+                                    (if greedy-entry
+                                        (cdr greedy-entry)
+                                        (or (record-ref record "greedy") #f)))
+                              (cons "fingerprint" fingerprint)
+                              (cons "guarantee" guarantee))))))
+                  (lambda (key . args)
+                    (reply-json
+                     (obj (cons "error"
+                                (format #f "replay failed: ~a ~s" key args)))
+                     502))))))))
 (get "/khala" (lambda (rc) (serve-ui rc)))
 (get "/khala/(models|history|chat|settings)"
      (lambda (rc) (serve-ui rc)))

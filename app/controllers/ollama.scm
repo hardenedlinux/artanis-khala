@@ -94,12 +94,19 @@
                                 (obj (cons "model" model) (cons "created_at" (ollama-now-string))
                                      (cons "response" text) (cons "done" #t)
                                      (cons "done_reason" "stop")))))
+                         ;; The engine returns the reply's timing and, from
+                         ;; the SonicBoom engine, its provenance (the seed and
+                         ;; whether it sampled). A key the engine did not
+                         ;; report is left out rather than sent as false.
                          (for-each (lambda (key)
-                           (set! final (make-json-object
-                             (append (json-object-fields final)
-                               (list (cons (symbol->string key) (assoc-ref result key)))))))
+                           (let ((entry (assoc key result)))
+                             (when entry
+                               (set! final (make-json-object
+                                 (append (json-object-fields final)
+                                   (list (cons (symbol->string key)
+                                               (cdr entry)))))))))
                            '(total_duration load_duration prompt_eval_count prompt_eval_duration
-                             eval_count eval_duration))
+                             eval_count eval_duration seed greedy))
                          (cond
                           ((and openai? stream?) (send "data: [DONE]\n\n"))
                           (openai?
