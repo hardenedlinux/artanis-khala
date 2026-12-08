@@ -3,6 +3,7 @@
 
 (define-module (app models studio)
   #:use-module (ice-9 format)
+  #:use-module (ice-9 ftw)
   #:use-module (ice-9 optargs)
   #:use-module (ice-9 textual-ports)
   #:use-module (rnrs bytevectors)
@@ -16,6 +17,8 @@
   #:use-module (khala config)
   #:use-module (khala engine)
   #:use-module (khala json)
+  #:use-module (khala model-lifecycle)
+  #:use-module (khala models)
   #:use-module (khala png)
   #:use-module ((khala studio assets) #:prefix fs:)
   #:use-module ((khala studio persistence) #:prefix db:)
@@ -94,6 +97,7 @@
             studio-test-model-profile!
             studio-discover-model-profile-models
             studio-update-model-routing!
+            studio-update-image-model!
             studio-create-embedding-profile!
             studio-update-embedding-profile!
             studio-delete-embedding-profile!
@@ -119,9 +123,12 @@
 (define max-profile-json-length 32000)
 (define max-extraction-source-length 2000000)
 (define max-extraction-characters 60)
+(define default-continuation-characters 600)
+(define max-continuation-characters 3000)
+(define max-continuation-tokens 4096)
 
 (define model-protocols
-  '("openai-compatible" "gemini-native" "anthropic-messages" "fake"))
+  '("openai-compatible" "gemini-native" "anthropic-messages" "fake" "sonicboom"))
 (define embedding-protocols '("openai-embeddings"))
 (define model-task-keys
   '("writing" "character_development" "scene_extraction" "storyboard_planning"))
@@ -281,6 +288,10 @@
 
 (define (identity-to-json value)
   (if (null? value) "{}" (json-encode (json-normalize value))))
+
+(define (json-object-value text)
+  (let ((value (identity-from-json text)))
+    (if (null? value) (make-json-object '()) value)))
 
 (define (storyboard-shots text)
   (if (or (not (string? text)) (string-null? text))
@@ -527,6 +538,50 @@
   (let ((engine (config-ref config 'engine)))
     (if (equal? engine "sonicboom") "sonicboom" "fake")))
 
+(define (trimmed-setting-value value)
+  (and (string? value)
+       (let ((text (string-trim-both value)))
+         (and (not (string-null? text)) text))))
+
+(define (directory-exists? path)
+  (and (file-exists? path) (file-is-directory? path)))
+
+(define (image-model-directory? path)
+  (and (directory-exists? path)
+       (directory-exists? (string-append path "/transformer"))
+       (directory-exists? (string-append path "/vae"))))
+
+(define (installed-image-models config)
+  (let ((folder (model-path config "checkpoints")))
+    (if (not (directory-exists? folder))
+        '()
+        (sort (filter
+               (lambda (name)
+                 (image-model-directory? (string-append folder "/" name)))
+               (scandir folder
+                        (lambda (name)
+                          (not (or (member name '("." ".."))
+                                   (string-prefix? "." name))))))
+              string<?))))
+
+(define (configured-image-model config)
+  (or (trimmed-setting-value
+       (db:studio-get-setting config "studio_image_model"))
+      (trimmed-setting-value (config-ref config 'studio_image_model))))
+
+(define (image-model-options config)
+  (let* ((installed (installed-image-models config))
+         (configured (configured-image-model config))
+         (names (if (and configured (not (member configured installed)))
+                    (cons configured installed)
+                    installed)))
+    (map (lambda (name) `(("id" . ,name) ("name" . ,name)))
+         (delete-duplicates (sort names string<?) string=?))))
+
+(define (studio-image-config config)
+  (let ((model (configured-image-model config)))
+    (if model (acons 'studio_image_model model config) config)))
+
 (define (studio-image-generation-capabilities config)
   (let* ((engine-name (configured-engine config))
          (engine (if (equal? engine-name "sonicboom") 'sonicboom 'fake))
@@ -607,7 +662,7 @@
     ((anthropic-messages)
      '(("temperature" . #t) ("top_p" . #t) ("streaming" . #t)
        ("json" . #f) ("reasoning" . #f)))
-    ((fake)
+    ((fake sonicboom)
      '(("temperature" . #t) ("top_p" . #t) ("streaming" . #t)
        ("json" . #t) ("reasoning" . #f)))
     (else '())))
@@ -651,7 +706,7 @@
 
 (define (default-model-parameters protocol)
   (case (string->symbol protocol)
-    ((openai-compatible gemini-native anthropic-messages fake)
+    ((openai-compatible gemini-native anthropic-messages fake sonicboom)
      '(("max_output_tokens" . 2048) ("temperature" . 0.7)
        ("top_p" . 1.0) ("stream" . #t)))
     (else '())))
@@ -755,11 +810,11 @@
       ("protocol" . ,(assoc-ref profile 'protocol))
       ("base_url" . ,(assoc-ref profile 'base_url))
       ("model_id" . ,(assoc-ref profile 'model_id))
-      ("custom_headers" . ,(identity-from-json
+      ("custom_headers" . ,(json-object-value
                             (assoc-ref profile 'custom_headers)))
       ("timeout_seconds" . ,(assoc-ref profile 'timeout_seconds))
-      ("parameters" . ,(identity-from-json (assoc-ref profile 'parameters)))
-      ("capabilities" . ,(identity-from-json (assoc-ref profile 'capabilities)))
+      ("parameters" . ,(json-object-value (assoc-ref profile 'parameters)))
+      ("capabilities" . ,(json-object-value (assoc-ref profile 'capabilities)))
       ("enabled" . ,(assoc-ref profile 'enabled))
       ("api_key_configured" . ,(and key #t))
       ("api_key_masked" . ,(mark (secret:studio-secret-mask key)))
@@ -777,7 +832,7 @@
       ("dimensions" . ,(mark (assoc-ref profile 'dimensions)))
       ("batch_size" . ,(assoc-ref profile 'batch_size))
       ("timeout_seconds" . ,(assoc-ref profile 'timeout_seconds))
-      ("custom_headers" . ,(identity-from-json
+      ("custom_headers" . ,(json-object-value
                             (assoc-ref profile 'custom_headers)))
       ("enabled" . ,(assoc-ref profile 'enabled))
       ("api_key_configured" . ,(and key #t))
@@ -819,31 +874,61 @@
    ((vector? value) (list->vector (map public-json-tree (vector->list value))))
    (else value)))
 
+(define (legacy-profile-name protocol model)
+  (cond ((equal? protocol "sonicboom")
+         (format #f "SonicBoom Local (~a)" model))
+        ((equal? protocol "fake")
+         (format #f "Legacy Writing Model (~a)" model))
+        (else #f)))
+
+(define (normalize-legacy-model-profile-name! config profile)
+  (let* ((protocol (assoc-ref profile 'protocol))
+         (model (assoc-ref profile 'model_id))
+         (name (assoc-ref profile 'name))
+         (desired (legacy-profile-name protocol model)))
+    (when (and desired
+               name
+               (not (equal? name desired))
+               (string-prefix? "SonicBoom Local (" name))
+      (db:studio-update-model-profile! config (assoc-ref profile 'id)
+                                       `((name . ,desired))))))
+
 (define (ensure-legacy-model-profile! config)
-  (when (and (null? (db:studio-list-model-profiles config))
-             (equal? (configured-engine config) "fake")
-             (configured-model config))
-    (let* ((id (db:studio-new-id))
-           (model (configured-model config)))
-      (db:studio-create-model-profile!
-       config id
-       `((name . ,(format #f "Legacy Writing Model (~a)" model))
-         (provider . "legacy")
-         (protocol . "fake")
-         (base_url . "fake://local")
-         (model_id . ,model)
-         (custom_headers . "{}")
-         (timeout_seconds . 60)
-         (parameters . ,(json-encode
-                         (json-normalize (default-model-parameters "fake"))))
-         (capabilities . ,(json-encode
-                           (json-normalize
-                            (default-model-capabilities "fake"))))
-         (enabled . #t)))
-      (db:studio-set-setting! config "default_model_profile_id" id)
-      (db:studio-set-task-assignments!
-       config (map (lambda (task) `((task . ,task) (profile_id . ,id)))
-                   model-task-keys)))))
+  (let* ((profiles (db:studio-list-model-profiles config))
+         (engine (configured-engine config))
+         (sonic? (equal? engine "sonicboom"))
+         (configured (configured-model config))
+         (model (if sonic? (or configured (default-model config)) configured)))
+    (when (and (null? profiles) model (or sonic? configured))
+      (let* ((id (db:studio-new-id))
+             (protocol (if sonic? "sonicboom" "fake"))
+             (provider (if sonic? "sonicboom" "legacy"))
+             (base-url (if sonic? "local://sonicboom" "fake://local"))
+             (name (if sonic?
+                       (format #f "SonicBoom Local (~a)" model)
+                       (format #f "Legacy Writing Model (~a)" model))))
+        (db:studio-create-model-profile!
+         config id
+         `((name . ,name)
+           (provider . ,provider)
+           (protocol . ,protocol)
+           (base_url . ,base-url)
+           (model_id . ,model)
+           (custom_headers . "{}")
+           (timeout_seconds . 60)
+           (parameters . ,(json-encode
+                           (json-normalize (default-model-parameters protocol))))
+           (capabilities . ,(json-encode
+                             (json-normalize
+                              (default-model-capabilities protocol))))
+           (enabled . #t)))
+        (db:studio-set-setting! config "default_model_profile_id" id)
+        (db:studio-set-task-assignments!
+         config (map (lambda (task) `((task . ,task) (profile_id . ,id)))
+                     model-task-keys))))
+    (for-each (lambda (profile)
+                (normalize-legacy-model-profile-name! config profile))
+              profiles)))
 
 (define (studio-model-settings config)
   (ensure-legacy-model-profile! config)
@@ -852,10 +937,7 @@
          (default-llm (db:studio-get-setting config "default_model_profile_id"))
          (default-embedding (db:studio-get-setting
                              config "default_embedding_profile_id"))
-         (setting-value (lambda (value)
-                          (and value
-                               (not (string-null? value))
-                               value))))
+         (setting-value trimmed-setting-value))
     `(("llm_profiles" . ,(map (lambda (profile)
                                 (public-model-profile config profile))
                               profiles))
@@ -865,6 +947,8 @@
       ("default_llm_profile_id" . ,(mark (setting-value default-llm)))
       ("default_embedding_profile_id"
        . ,(mark (setting-value default-embedding)))
+      ("image_model" . ,(mark (configured-image-model config)))
+      ("image_models" . ,(list->vector (image-model-options config)))
       ("task_assignments" . ,(assignment-map
                               (db:studio-list-task-assignments config)))
       ("provider_presets" . ,(public-json-tree provider:studio-provider-presets))
@@ -911,7 +995,9 @@
                        (object-ref body "model_id")
                        model-default)
                    (not (equal? protocol "fake")))))
-      (unless (or (equal? protocol "fake") (valid-provider-url? base))
+      (unless (or (equal? protocol "fake")
+                  (equal? protocol "sonicboom")
+                  (valid-provider-url? base))
         (api-fail 400 "VALIDATION_ERROR"
                   "base_url must be an explicit http(s) URL without credentials"))
       `((name . ,(if (object-has? body "name")
@@ -1029,11 +1115,15 @@
             (apply throw key args))))))
 
 (define (studio-discover-model-profile-models config id)
-  (let ((profile (private-profile config "llm"
-                                  (require-model-profile config id))))
+  (let* ((profile (private-profile config "llm"
+                                   (require-model-profile config id)))
+         (local-models (if (equal? (assoc-ref profile 'protocol) "sonicboom")
+                           (available-models config)
+                           '())))
     (catch #t
       (lambda ()
-        (let ((models (provider:studio-discover-profile-models profile)))
+        (let ((models (provider:studio-discover-profile-models
+                       profile #:local-models local-models)))
           `(("models" . ,(list->vector (map json-normalize models))))))
       (lambda (key . args)
         (if (eq? key 'studio-provider-error)
@@ -1104,6 +1194,29 @@
     (unless (null? assignments)
       (db:studio-set-task-assignments! config (reverse assignments)))
     (studio-model-settings config)))
+
+(define (studio-update-image-model! config body)
+  (let* ((body (or body '())))
+    (unless (object-has? body "model")
+      (api-fail 400 "VALIDATION_ERROR" "model is required"))
+    (let* ((raw (object-ref body "model"))
+           (model (cond
+                   ((eq? raw 'null) "")
+                   ((not (string? raw))
+                    (api-fail 400 "VALIDATION_ERROR"
+                              "model must be a string or null"))
+                   (else (string-trim-both raw)))))
+      (when (> (string-length model) max-model-id-length)
+        (api-fail 400 "VALIDATION_ERROR" "model is too large"))
+      (when (and (not (string-null? model))
+                 (not (valid-safe-id? model)))
+        (api-fail 400 "VALIDATION_ERROR" "model must be a safe model ID"))
+      (when (and (not (string-null? model))
+                 (not (member model (installed-image-models config))))
+        (api-fail 422 "INVALID_IMAGE_MODEL"
+                  "model must name an installed MOSS-Image directory under checkpoints"))
+      (db:studio-set-setting! config "studio_image_model" model)
+      (studio-model-settings config))))
 
 (define (embedding-profile-values body existing)
   (let* ((protocol (if (object-has? body "protocol")
@@ -1757,10 +1870,12 @@
       ("protocol" . ,(mark protocol))
       ("base_url" . ,(mark (and profile (assoc-ref profile 'base_url))))
       ("external_provider" . ,(and profile
-                                    (not (equal? protocol "fake"))
+                                    (not (or (equal? protocol "fake")
+                                             (equal? protocol "sonicboom")))
                                     #t))
       ("may_incur_charges" . ,(and protocol
-                                   (not (equal? protocol "fake"))
+                                   (not (or (equal? protocol "fake")
+                                            (equal? protocol "sonicboom")))
                                    #t)))))
 
 (define (studio-acceptance-overview config)
@@ -2705,7 +2820,8 @@
     (let* ((pngs
             (catch #t
               (lambda ()
-                (comfy-render-image! config prompt width height
+                (comfy-render-image! (studio-image-config config)
+                                     prompt width height
                                      (character-artwork-seed)))
               (lambda (key . args)
                 (format (current-error-port)
@@ -2736,7 +2852,8 @@
                       ("character_id" . ,cid)
                       ("outfit_id" . ,(mark (and outfit (assoc-ref outfit 'id))))
                       ("engine" . ,(configured-engine config))
-                      ("model" . ,(or (configured-model config)
+                      ("model" . ,(or (configured-image-model config)
+                                      (configured-model config)
                                       (configured-engine config)))
                       ("provider" . "moss-image")
                       ("adapter" . "engine-run-t2i")
@@ -4750,7 +4867,8 @@
            (pngs
             (catch #t
               (lambda ()
-                (comfy-render-image! config prompt storyboard-image-width
+                (comfy-render-image! (studio-image-config config)
+                                     prompt storyboard-image-width
                                      storyboard-image-height
                                      (+ (current-time) (random 1000000))
                                      #:references
@@ -4782,6 +4900,9 @@
                   (json-encode
                    (json-normalize
                     `(("engine" . ,(configured-engine config))
+                      ("model" . ,(or (configured-image-model config)
+                                      (configured-model config)
+                                      (configured-engine config)))
                       ("prompt" . ,prompt)
                       ("scene_id" . ,sid)
                       ("shot_id" . ,(assoc-ref shot "id"))
@@ -5537,7 +5658,7 @@
 (define (context-field body key)
   (optional-string-field body key #:max max-context-length))
 
-(define (build-ai-prompt mode document body)
+(define (build-ai-prompt mode document body target-chars)
   (let* ((selected (context-field body "selected_text"))
          (before (context-field body "context_before"))
          (after (context-field body "context_after"))
@@ -5549,16 +5670,23 @@
                             (clip-head content 32000)))
          (fallback-before (if (string-null? before)
                               (clip-tail document-text 16000)
-                              before)))
+                              before))
+         (length-guidance
+          (if (equal? mode "continue")
+              (format #f
+                      "\n\nTARGET CONTINUATION LENGTH\nApproximately ~a Chinese characters. Stop at a natural sentence boundary near this target; do not pad the result to reach it.\n"
+                      target-chars)
+              "")))
     (format #f
-            "WORKPLACE DOCUMENT\nTitle: ~a\nKind: ~a\nFormat: markdown\n\nCURRENT DOCUMENT\n~a\n\nSELECTED TEXT\n~a\n\nCONTEXT BEFORE THE CURSOR OR SELECTION\n~a\n\nCONTEXT AFTER THE CURSOR OR SELECTION\n~a\n\nAUTHOR INSTRUCTION\n~a\n"
+            "WORKPLACE DOCUMENT\nTitle: ~a\nKind: ~a\nFormat: markdown\n\nCURRENT DOCUMENT\n~a\n\nSELECTED TEXT\n~a\n\nCONTEXT BEFORE THE CURSOR OR SELECTION\n~a\n\nCONTEXT AFTER THE CURSOR OR SELECTION\n~a\n\nAUTHOR INSTRUCTION\n~a~a"
             (assoc-ref document 'title)
             (assoc-ref document 'kind)
             document-text
             selected
             fallback-before
             after
-            (if (string-null? instruction) "(none)" instruction))))
+            (if (string-null? instruction) "(none)" instruction)
+            length-guidance)))
 
 (define (resolve-engine config)
   (if (equal? (configured-engine config) "sonicboom")
@@ -5579,24 +5707,42 @@
                           "continue.md"
                           "inspire.md"))
          (system (read-prompt prompt-name))
+         (target-chars (and (equal? mode "continue")
+                            (optional-integer-field
+                             body "target_chars" 50 max-continuation-characters
+                             default-continuation-characters)))
          (max-tokens (if (equal? mode "continue")
-                         (optional-integer-field body "max_tokens" 1 4096 1024)
+                         (if (object-has? body "max_tokens")
+                             (optional-integer-field body "max_tokens" 1
+                                                     max-continuation-tokens 1024)
+                             (min max-continuation-tokens
+                                  (max 64 (ceiling (* target-chars 3/2)))))
                          1024))
          (messages
           (list `(("role" . "system") ("content" . ,system))
                 `(("role" . "user")
-                  ("content" . ,(build-ai-prompt mode document body)))))
+                  ("content" . ,(build-ai-prompt mode document body
+                                                 target-chars)))))
          (options `(("temperature" . 0.85)
                     ("num_predict" . ,max-tokens)
                     ("max_output_tokens" . ,max-tokens)
                     ("stream" . ,(equal? mode "continue")))))
-    (prepare-task-chat config "writing" messages options body)))
+    (let ((prepared (prepare-task-chat config "writing" messages options body)))
+      (if target-chars
+          (acons 'target_chars target-chars prepared)
+          prepared))))
 
 (define* (studio-run-ai prepared #:key (on-token (lambda (token) #t))
                         (cancelled? (lambda () #f)))
   (if (assoc-ref prepared 'profile)
       (catch #t
         (lambda ()
+          ;; A non-local profile does not use the resident SonicBoom model.
+          ;; Release it before the request so the local slot follows the
+          ;; author's active model choice instead of lingering in the
+          ;; background.
+          (unless (equal? (assoc-ref prepared 'protocol) "sonicboom")
+            (release-resident-model!))
           (provider:studio-chat-with-profile
            (assoc-ref prepared 'profile)
            (assoc-ref prepared 'messages)

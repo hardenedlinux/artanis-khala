@@ -42,6 +42,13 @@ interface ImageGenerationCapabilities {
   engine: string; available: boolean; reference_images: boolean;
   reference_mode: string; max_references: number;
 }
+interface ModelLifecycleStatus {
+  phase: "idle" | "loading" | "switching" | "running" | "ready" | "unloading" | "error";
+  kind: string | null; current_model: string | null; target_model: string | null;
+  message: string; progress: number | null;
+  resident?: boolean;
+  started_at: number; updated_at: number;
+}
 type IdentityKey = "literary_identity" | "visual_identity" | "vocal_identity" | "performance_identity";
 interface StudioCharacter {
   id: string; workplace_id: string; name: string; role: string; summary: string;
@@ -150,7 +157,7 @@ interface SceneExtractionSourceInput {
   selection_end: number | null;
 }
 
-type ModelProtocol = "openai-compatible" | "gemini-native" | "anthropic-messages" | "fake";
+type ModelProtocol = "openai-compatible" | "gemini-native" | "anthropic-messages" | "fake" | "sonicboom";
 interface ModelProfile {
   id: string; name: string; provider: string; protocol: ModelProtocol;
   base_url: string; model_id: string; custom_headers: Record<string, string>;
@@ -169,6 +176,7 @@ interface EmbeddingProfile {
 interface ModelSettings {
   llm_profiles: ModelProfile[]; embedding_profiles: EmbeddingProfile[];
   default_llm_profile_id: string | null; default_embedding_profile_id: string | null;
+  image_model: string | null; image_models: { id: string; name: string }[];
   task_assignments: Record<string, string | null>;
   provider_presets: Record<string, { name: string; protocol: ModelProtocol; base_url: string; model_id: string }>;
   protocols: Record<string, { label: string; supports_model_list: boolean; supports_streaming: boolean; supports_json: boolean }>;
@@ -478,6 +486,9 @@ function countWords(value: string): number {
   const rest = text.replace(/[\u2E80-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/g, " ");
   const words = (rest.match(/[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*/g) || []).length;
   return cjk + words;
+}
+function clampContinueChars(value: number): number {
+  return Number.isFinite(value) ? Math.min(3000, Math.max(50, Math.round(value))) : 600;
 }
 function fmtDate(value?: string | null): string {
   if (!value) return "尚未打开";
@@ -2407,11 +2418,11 @@ const MODEL_TASK_INFO = [
 ];
 
 const MODEL_CAPABILITY_INFO = [
-  { key: "temperature", label: "Temperature" },
-  { key: "top_p", label: "Top P" },
-  { key: "streaming", label: "Streaming" },
-  { key: "json", label: "JSON Output" },
-  { key: "reasoning", label: "Reasoning" },
+  { key: "temperature", label: "Temperature", zh: "温度", hint: "允许发送 temperature，控制输出随机性。" },
+  { key: "top_p", label: "Top P", zh: "采样", hint: "允许发送 top_p，控制候选词采样范围。" },
+  { key: "streaming", label: "Streaming", zh: "流式", hint: "允许以流式方式接收模型输出。" },
+  { key: "json", label: "JSON Output", zh: "JSON", hint: "允许请求 JSON 模式或结构化输出。" },
+  { key: "reasoning", label: "Reasoning", zh: "推理", hint: "允许发送 reasoning_effort 等推理控制。" },
 ];
 
 interface ModelProfileDraft {
@@ -2435,6 +2446,30 @@ function defaultCapabilities(protocol: ModelProtocol): Record<string, boolean> {
   return { temperature: true, top_p: true, streaming: true, json: true };
 }
 
+function protocolMark(protocol: ModelProtocol): string {
+  if (protocol === "openai-compatible") return "OA";
+  if (protocol === "gemini-native") return "GM";
+  if (protocol === "anthropic-messages") return "AN";
+  if (protocol === "sonicboom") return "SB";
+  return "FX";
+}
+
+function modelOptionLabel(model: { id: string; name?: string | null }) {
+  const id = (model.id || "").trim();
+  const name = (model.name || "").trim();
+  if (!name || !id || name === id || name.includes(id)) return name || id;
+  return `${name} (${id})`;
+}
+
+function llmProfileOptionLabel(profile: ModelProfile) {
+  const name = (profile.name || "").trim();
+  const model = (profile.model_id || "").trim();
+  if (profile.protocol === "sonicboom") return model || name || profile.protocol;
+  if (!model) return name ? `${name} · ${profile.protocol}` : profile.protocol;
+  if (!name || name === model || name.includes(model)) return name || model;
+  return `${name} · ${model}`;
+}
+
 function blankModelDraft(protocol: ModelProtocol = "openai-compatible"): ModelProfileDraft {
   return {
     name: "", provider: "custom", protocol, base_url: "", model_id: "", api_key: "",
@@ -2452,7 +2487,7 @@ function modelDraftFrom(profile: ModelProfile): ModelProfileDraft {
   return {
     id: profile.id, name: profile.name, provider: profile.provider,
     protocol: profile.protocol, base_url: profile.base_url, model_id: profile.model_id,
-    api_key: "", headers: JSON.stringify(profile.custom_headers || {}, null, 2),
+    api_key: "", headers: JSON.stringify(normalizedHeaders(profile.custom_headers), null, 2),
     timeout_seconds: profile.timeout_seconds || 60, enabled: profile.enabled,
     temperature: parameters.temperature != null ? String(parameters.temperature) : "",
     top_p: parameters.top_p != null ? String(parameters.top_p) : "",
@@ -2469,11 +2504,17 @@ function modelDraftFrom(profile: ModelProfile): ModelProfileDraft {
   };
 }
 
+function normalizedHeaders(value: any): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, String(item)]));
+}
+
 function parsedHeaders(text: string): Record<string, string> {
   if (!text.trim()) return {};
   const value = JSON.parse(text);
-  if (!value || Array.isArray(value) || typeof value !== "object") throw new Error("自定义 Headers 必须是 JSON 对象");
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, String(item)]));
+  if (value == null || (Array.isArray(value) && value.length === 0)) return {};
+  if (Array.isArray(value) || typeof value !== "object") throw new Error("自定义 Headers 必须是 JSON 对象");
+  return normalizedHeaders(value);
 }
 
 function modelProfilePayload(draft: ModelProfileDraft) {
@@ -2509,7 +2550,7 @@ function embeddingDraftFrom(profile: EmbeddingProfile): EmbeddingProfileDraft {
     base_url: profile.base_url, model_id: profile.model_id, api_key: "",
     dimensions: profile.dimensions != null ? String(profile.dimensions) : "",
     batch_size: profile.batch_size || 16, timeout_seconds: profile.timeout_seconds || 60,
-    headers: JSON.stringify(profile.custom_headers || {}, null, 2), enabled: profile.enabled,
+    headers: JSON.stringify(normalizedHeaders(profile.custom_headers), null, 2), enabled: profile.enabled,
   };
 }
 
@@ -2579,9 +2620,10 @@ function ManualAcceptancePanel({ notify }: { notify: (message: string) => void }
   </section>;
 }
 
-function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorFontSize, defaultCover, setDefaultCover, notify }: {
+function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorFontSize, menuFontSize, setMenuFontSize, defaultCover, setDefaultCover, notify }: {
   workplace: Workplace; capabilities: Capabilities | null; editorFontSize: number;
-  setEditorFontSize: (value: number) => void; defaultCover: string;
+  setEditorFontSize: (value: number) => void; menuFontSize: number;
+  setMenuFontSize: (value: number) => void; defaultCover: string;
   setDefaultCover: (value: string) => void; notify: (message: string) => void;
 }) {
   const [settings, setSettings] = React.useState<ModelSettings | null>(null);
@@ -2595,6 +2637,8 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
   const [routingDraft, setRoutingDraft] = React.useState<Record<string, string>>({});
   const [defaultDraft, setDefaultDraft] = React.useState("");
   const [routingBusy, setRoutingBusy] = React.useState(false);
+  const [imageModelDraft, setImageModelDraft] = React.useState("");
+  const [imageModelBusy, setImageModelBusy] = React.useState(false);
   const [embeddingDraft, setEmbeddingDraft] = React.useState<EmbeddingProfileDraft>(blankEmbeddingDraft());
   const [embeddingBusy, setEmbeddingBusy] = React.useState(false);
   const [embeddingTestText, setEmbeddingTestText] = React.useState("Khala Studio embedding connection test.");
@@ -2607,6 +2651,7 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
     setProfileDraft(selected ? modelDraftFrom(selected) : blankModelDraft());
     setDefaultDraft(next.default_llm_profile_id || "");
     setRoutingDraft(Object.fromEntries(next.tasks.map(task => [task, next.task_assignments[task] || ""])));
+    setImageModelDraft(next.image_model || "");
     const embedding = next.embedding_profiles.find(profile => profile.id === embeddingDraft.id)
       || next.embedding_profiles[0];
     setEmbeddingDraft(embedding ? embeddingDraftFrom(embedding) : blankEmbeddingDraft());
@@ -2641,15 +2686,23 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
   }
 
   function changeProtocol(protocol: ModelProtocol) {
+    setDiscoveredModels([]);
     setProfileDraft(previous => ({
       ...previous, protocol, capabilities: defaultCapabilities(protocol),
       json_mode: protocol !== "anthropic-messages",
     }));
   }
 
+  function resetCapabilities() {
+    setProfileDraft(previous => ({ ...previous, capabilities: defaultCapabilities(previous.protocol) }));
+  }
+
   async function saveProfile() {
     if (!profileDraft.name.trim()) { setError("Profile 名称不能为空"); return; }
-    if (profileDraft.protocol !== "fake" && (!profileDraft.base_url.trim() || !profileDraft.model_id.trim())) {
+    if (profileDraft.protocol !== "fake" && !profileDraft.model_id.trim()) {
+      setError("Model ID 必须填写。"); return;
+    }
+    if (profileDraft.protocol !== "fake" && profileDraft.protocol !== "sonicboom" && !profileDraft.base_url.trim()) {
       setError("Base URL 与 Model ID 都必须填写；模型列表获取失败时也可以手动填写。"); return;
     }
     setProfileBusy(true); setError("");
@@ -2722,24 +2775,51 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
     } finally { setRoutingBusy(false); }
   }
 
+  async function saveImageModel() {
+    setImageModelBusy(true); setError("");
+    try {
+      const next = await api<ModelSettings>("/settings/image-model", {
+        method: "PUT", body: { model: imageModelDraft || null },
+      });
+      installSettings(next);
+      notify(next.image_model ? `图像模型已保存：${next.image_model}` : "图像模型已清空；将使用服务端配置回退");
+    } catch (cause: any) {
+      setError(`${cause?.code || "IMAGE_MODEL_SAVE_FAILED"}：${cause?.message || "保存图像模型失败"}`);
+    } finally { setImageModelBusy(false); }
+  }
+
   function selectEmbedding(profile: EmbeddingProfile) {
     setEmbeddingDraft(embeddingDraftFrom(profile));
     setEmbeddingResult(""); setError("");
   }
 
-  async function saveEmbedding() {
+  async function persistEmbeddingDraft(): Promise<EmbeddingProfile> {
     if (!embeddingDraft.name.trim() || !embeddingDraft.base_url.trim() || !embeddingDraft.model_id.trim()) {
-      setError("Embedding Profile 的名称、Base URL 和 Model ID 都必须填写。"); return;
+      throw new Error("Embedding Profile 的名称、Base URL 和 Model ID 都必须填写。");
     }
+    const payload = embeddingProfilePayload(embeddingDraft);
+    const saved = await api<EmbeddingProfile>(
+      embeddingDraft.id ? `/settings/embedding-profiles/${embeddingDraft.id}` : "/settings/embedding-profiles",
+      { method: embeddingDraft.id ? "PUT" : "POST", body: payload },
+    );
+    setSettings(current => {
+      if (!current) return current;
+      const exists = current.embedding_profiles.some(profile => profile.id === saved.id);
+      return {
+        ...current,
+        embedding_profiles: exists
+          ? current.embedding_profiles.map(profile => profile.id === saved.id ? saved : profile)
+          : [...current.embedding_profiles, saved],
+      };
+    });
+    setEmbeddingDraft(embeddingDraftFrom(saved));
+    return saved;
+  }
+
+  async function saveEmbedding() {
     setEmbeddingBusy(true); setError("");
     try {
-      const payload = embeddingProfilePayload(embeddingDraft);
-      const saved = await api<EmbeddingProfile>(
-        embeddingDraft.id ? `/settings/embedding-profiles/${embeddingDraft.id}` : "/settings/embedding-profiles",
-        { method: embeddingDraft.id ? "PUT" : "POST", body: payload },
-      );
-      await loadSettings();
-      setEmbeddingDraft(embeddingDraftFrom(saved));
+      await persistEmbeddingDraft();
       notify("Embedding Profile 已保存");
     } catch (cause: any) {
       setError(cause?.message || "保存 Embedding Profile 失败");
@@ -2759,16 +2839,17 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
   }
 
   async function testEmbedding() {
-    if (!embeddingDraft.id) { setError("请先保存 Embedding Profile，再执行测试。"); return; }
-    setEmbeddingBusy(true); setError(""); setEmbeddingResult("正在请求 Embedding…");
+    setEmbeddingBusy(true); setError(""); setEmbeddingResult("正在保存并请求 Embedding…");
     try {
-      const result = await api<any>(`/settings/embedding-profiles/${embeddingDraft.id}/test`, {
+      const saved = await persistEmbeddingDraft();
+      const result = await api<any>(`/settings/embedding-profiles/${saved.id}/test`, {
         method: "POST", body: { text: embeddingTestText },
       });
       setEmbeddingResult(`向量合法 · 实际模型 ${result.model} · 维度 ${result.dimensions}\n前三维：${JSON.stringify(result.sample)}`);
     } catch (cause: any) {
-      setEmbeddingResult("");
-      setError(`${cause?.code || "EMBEDDING_TEST_FAILED"}：${cause?.message || "Embedding 测试失败"}`);
+      const message = `${cause?.code || "EMBEDDING_TEST_FAILED"}：${cause?.message || "Embedding 测试失败"}`;
+      setEmbeddingResult(`测试失败\n${message}`);
+      setError(message);
     } finally { setEmbeddingBusy(false); }
   }
 
@@ -2786,6 +2867,15 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
     } finally { setEmbeddingBusy(false); }
   }
 
+  const selectableModels = discoveredModels.length
+    ? discoveredModels
+    : profileDraft.protocol === "sonicboom"
+      ? (capabilities?.models || []).map(model => ({ id: model.id, name: model.name || model.id }))
+      : [];
+  const selectedModel = selectableModels.some(model => model.id === profileDraft.model_id)
+    ? profileDraft.model_id
+    : "";
+
   return <div className="book-stage settings-workspace-stage">
     <div className="book-topline"><div><span className="folio-brand">KHALA STUDIO</span><span className="top-separator">/</span><span className="world-title">{workplace.title}</span><span className="top-separator">/</span><span className="document-crumb">MODEL SETTINGS</span></div><div className="book-actions"><button className="head-btn" onClick={() => void loadSettings()}>{loading ? "读取中…" : "重新读取"}</button><button className="head-btn close-book-button" onClick={() => notify("设置已由服务端保存，关闭 Workplace 不会丢失。")}>服务端配置</button></div></div>
     <div className="settings-workspace">
@@ -2795,18 +2885,18 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
         <section className="settings-panel routing-panel">
           <div className="settings-panel-head"><div><div className="eyebrow">TASK ASSIGNMENT</div><h2>全局默认与任务模型</h2><p>没有专属任务的模型会回退到全局默认；Embedding 不参与 LLM fallback。</p></div><button className="tool-button primary" disabled={routingBusy} onClick={() => void saveRouting()}>{routingBusy ? "保存中…" : "保存任务分配"}</button></div>
           <div className="routing-grid">
-            <label className="field-label">全局默认 LLM<select value={defaultDraft} onChange={(event: any) => setDefaultDraft(event.target.value)}><option value="">使用 Khala 旧配置回退</option>{settings.llm_profiles.map(profile => <option key={profile.id} value={profile.id} disabled={!profile.enabled}>{profile.name} · {profile.model_id || profile.protocol}</option>)}</select></label>
-            {MODEL_TASK_INFO.map(task => <label className="field-label" key={task.key}>{task.label}<small>{task.zh}</small><select value={routingDraft[task.key] || ""} onChange={(event: any) => setRoutingDraft(previous => ({ ...previous, [task.key]: event.target.value }))}><option value="">回退到全局默认</option>{settings.llm_profiles.map(profile => <option key={profile.id} value={profile.id} disabled={!profile.enabled}>{profile.name} · {profile.model_id || profile.protocol}</option>)}</select></label>)}
+            <label className="field-label">全局默认 LLM<select value={defaultDraft} onChange={(event: any) => setDefaultDraft(event.target.value)}><option value="">使用 Khala 旧配置回退</option>{settings.llm_profiles.map(profile => <option key={profile.id} value={profile.id} disabled={!profile.enabled}>{llmProfileOptionLabel(profile)}</option>)}</select></label>
+            {MODEL_TASK_INFO.map(task => <label className="field-label" key={task.key}>{task.label}<small>{task.zh}</small><select value={routingDraft[task.key] || ""} onChange={(event: any) => setRoutingDraft(previous => ({ ...previous, [task.key]: event.target.value }))}><option value="">回退到全局默认</option>{settings.llm_profiles.map(profile => <option key={profile.id} value={profile.id} disabled={!profile.enabled}>{llmProfileOptionLabel(profile)}</option>)}</select></label>)}
           </div>
           <div className="settings-legacy-note">旧配置：engine <code>{settings.legacy.engine}</code> · model <code>{settings.legacy.model || "(none)"}</code>{settings.legacy.fallback_available ? " · 可作为未分配任务时的兼容回退" : " · 目前没有可用的旧模型回退"}</div>
         </section>
 
         <section className="settings-panel">
-          <div className="settings-panel-head"><div><div className="eyebrow">LANGUAGE MODELS</div><h2>LLM Profiles</h2><p>OpenAI-compatible、Gemini Native、Anthropic Messages 与 fake 测试引擎。自定义模型 ID 永远可以手动填写。</p></div><div className="settings-add-profile"><select value={presetToAdd} onChange={(event: any) => setPresetToAdd(event.target.value)}>{Object.entries(settings.provider_presets).map(([key, preset]) => <option key={key} value={key}>{preset.name}</option>)}</select><button className="tool-button" onClick={() => choosePreset(presetToAdd)}><Icon name="plus"/>从预设添加</button><button className="quiet-button" onClick={() => setProfileDraft(blankModelDraft())}>空白自定义</button></div></div>
+          <div className="settings-panel-head"><div><div className="eyebrow">LANGUAGE MODELS</div><h2>LLM Profiles</h2><p>OpenAI-compatible、Gemini Native、Anthropic Messages、SonicBoom 本地与 fake 测试引擎。自定义模型 ID 永远可以手动填写。</p></div><div className="settings-add-profile"><select value={presetToAdd} onChange={(event: any) => setPresetToAdd(event.target.value)}>{Object.entries(settings.provider_presets).map(([key, preset]) => <option key={key} value={key}>{preset.name}</option>)}</select><button className="tool-button" onClick={() => choosePreset(presetToAdd)}><Icon name="plus"/>从预设添加</button><button className="quiet-button" onClick={() => setProfileDraft(blankModelDraft())}>空白自定义</button></div></div>
           <div className="model-settings-layout">
             <aside className="model-profile-list">
               {!settings.llm_profiles.length && <div className="asset-inline-empty">还没有模型 Profile。</div>}
-              {settings.llm_profiles.map(profile => <button key={profile.id} className={`model-profile-row ${profileDraft.id === profile.id ? "active" : ""} ${profile.enabled ? "" : "disabled"}`} onClick={() => selectProfile(profile)}><span className="model-protocol-mark">{profile.protocol === "openai-compatible" ? "OA" : profile.protocol === "gemini-native" ? "GM" : profile.protocol === "anthropic-messages" ? "AN" : "FX"}</span><span><strong>{profile.name}</strong><small>{profile.model_id || "model not set"} · {profile.provider}</small><em>{profile.api_key_configured ? `KEY ${profile.api_key_masked}` : "NO KEY"} · {profile.enabled ? "ENABLED" : "DISABLED"}</em></span></button>)}
+              {settings.llm_profiles.map(profile => <button key={profile.id} className={`model-profile-row ${profileDraft.id === profile.id ? "active" : ""} ${profile.enabled ? "" : "disabled"}`} onClick={() => selectProfile(profile)}><span className="model-protocol-mark">{protocolMark(profile.protocol)}</span><span><strong>{profile.name}</strong><small>{profile.model_id || "model not set"} · {profile.provider}</small><em>{profile.api_key_configured ? `KEY ${profile.api_key_masked}` : "NO KEY"} · {profile.enabled ? "ENABLED" : "DISABLED"}</em></span></button>)}
             </aside>
             <div className="model-profile-editor">
               <div className="model-editor-heading"><div><div className="eyebrow">{profileDraft.id ? "EDIT PROFILE" : "NEW PROFILE"}</div><h3>{profileDraft.name || "未命名模型 Profile"}</h3></div><label className="switch-row"><input type="checkbox" checked={profileDraft.enabled} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, enabled: event.target.checked }))}/><span>启用</span></label></div>
@@ -2816,16 +2906,24 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
                 <label className="field-label">Protocol<select value={profileDraft.protocol} onChange={(event: any) => changeProtocol(event.target.value as ModelProtocol)}>{Object.entries(settings.protocols).map(([key, protocol]) => <option key={key} value={key}>{protocol.label}</option>)}</select></label>
                 <label className="field-label">Timeout (seconds)<input type="number" min={1} max={300} value={profileDraft.timeout_seconds} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, timeout_seconds: Number(event.target.value) }))}/></label>
                 <label className="field-label wide">Base URL<input value={profileDraft.base_url} maxLength={2048} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, base_url: event.target.value }))} placeholder="https://api.example.com/v1 或 http://127.0.0.1:11434/v1"/></label>
-                <label className="field-label wide">Model ID<div className="model-id-control"><input value={profileDraft.model_id} maxLength={512} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, model_id: event.target.value }))} placeholder="任意模型 ID；不依赖白名单"/><button className="quiet-button" disabled={profileBusy} onClick={() => void discoverModels()}>获取模型</button>{discoveredModels.length > 0 && <select value="" onChange={(event: any) => { if (event.target.value) setProfileDraft(previous => ({ ...previous, model_id: event.target.value })); }}><option value="">从已读取列表选择</option>{discoveredModels.map(model => <option key={model.id} value={model.id}>{model.name} ({model.id})</option>)}</select>}</div></label>
+                <label className="field-label wide">Model ID<div className="model-id-control"><input value={profileDraft.model_id} maxLength={512} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, model_id: event.target.value }))} placeholder="任意模型 ID；不依赖白名单"/><button className="quiet-button" disabled={profileBusy} onClick={() => void discoverModels()}>{profileDraft.protocol === "sonicboom" ? "刷新本地模型" : "获取模型"}</button>{selectableModels.length > 0 && <select value={selectedModel} onChange={(event: any) => { if (event.target.value) setProfileDraft(previous => ({ ...previous, model_id: event.target.value })); }}><option value="">{profileDraft.protocol === "sonicboom" ? "从 SonicBoom 本地模型选择" : "从已读取列表选择"}</option>{selectableModels.map(model => <option key={model.id} value={model.id}>{modelOptionLabel(model)}</option>)}</select>}</div>{profileDraft.protocol === "sonicboom" && selectableModels.length > 0 && <small>已识别 {selectableModels.length} 个 SonicBoom 本地模型；可直接选择后保存，也仍可手动输入。</small>}</label>
                 <label className="field-label wide">API Key<div className="secret-input"><input type="password" value={profileDraft.api_key} autoComplete="new-password" onChange={(event: any) => setProfileDraft(previous => ({ ...previous, api_key: event.target.value }))} placeholder={profileDraft.id ? "留空保留现有密钥" : "可留空用于本地服务"}/>{profileDraft.id && <small>{settings.llm_profiles.find(profile => profile.id === profileDraft.id)?.api_key_masked || "未配置密钥"}</small>}</div></label>
                 <label className="field-label wide">自定义 Headers（JSON 对象）<textarea rows={4} spellCheck={false} value={profileDraft.headers} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, headers: event.target.value }))}/><small>认证头请使用 API Key 字段，不接受 Authorization、x-api-key 或 Cookie。</small></label>
               </div>
-              <div className="capability-editor"><div className="eyebrow">CAPABILITIES · UNKNOWN IS ALLOWED</div><div className="capability-grid">{MODEL_CAPABILITY_INFO.map(item => <label key={item.key}><span>{item.label}</span><select value={profileDraft.capabilities[item.key] === true ? "yes" : profileDraft.capabilities[item.key] === false ? "no" : "unknown"} onChange={(event: any) => setProfileDraft(previous => { const capabilities = { ...previous.capabilities }; if (event.target.value === "unknown") delete capabilities[item.key]; else capabilities[item.key] = event.target.value === "yes"; return { ...previous, capabilities }; })}><option value="unknown">Unknown</option><option value="yes">Supported</option><option value="no">Not supported</option></select></label>)}</div><div className="settings-form-grid compact"><label className="field-label">Context Window<input value={profileDraft.context_window} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, context_window: event.target.value }))} placeholder="留空表示 Unknown"/></label><label className="field-label">Max Output Tokens<input value={profileDraft.max_output_tokens_limit} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, max_output_tokens_limit: event.target.value }))} placeholder="留空表示 Unknown"/></label></div></div>
-              <div className="parameter-editor"><div className="eyebrow">DEFAULT GENERATION PARAMETERS</div><div className="settings-form-grid compact"><label className="field-label">Temperature<input value={profileDraft.temperature} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, temperature: event.target.value }))} placeholder="留空则不发送"/></label><label className="field-label">Top P<input value={profileDraft.top_p} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, top_p: event.target.value }))} placeholder="留空则不发送"/></label><label className="field-label">Max Output Tokens<input value={profileDraft.max_output_tokens} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, max_output_tokens: event.target.value }))} placeholder="例如 4096"/></label><label className="field-label">Reasoning Effort<input value={profileDraft.reasoning_effort} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, reasoning_effort: event.target.value }))} placeholder="仅在 capability 支持时发送"/></label></div><div className="parameter-checks"><label><input type="checkbox" checked={profileDraft.stream} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, stream: event.target.checked }))}/> 默认 Streaming</label><label><input type="checkbox" checked={profileDraft.json_mode} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, json_mode: event.target.checked }))}/> 默认请求 JSON 输出</label></div></div>
+              <div className="capability-editor"><div className="capability-editor-head"><div><div className="eyebrow">MODEL CAPABILITIES</div><h4>请求参数能力声明</h4></div><button className="quiet-button" onClick={resetCapabilities}>恢复协议默认</button></div><p className="capability-help">这里不是模型测试，也不会自动探测能力。它只决定 Studio 是否允许发送对应参数：<strong>未知</strong> 不声明也不主动发送；<strong>支持</strong> 允许发送；<strong>不支持</strong> 永远不发送。默认值来自协议预设，可按服务端实际支持情况修改。</p><div className="capability-grid">{MODEL_CAPABILITY_INFO.map(item => <label className="capability-item" key={item.key}><span><strong>{item.label} · {item.zh}</strong><small>{item.hint}</small></span><select value={profileDraft.capabilities[item.key] === true ? "yes" : profileDraft.capabilities[item.key] === false ? "no" : "unknown"} onChange={(event: any) => setProfileDraft(previous => { const capabilities = { ...previous.capabilities }; if (event.target.value === "unknown") delete capabilities[item.key]; else capabilities[item.key] = event.target.value === "yes"; return { ...previous, capabilities }; })}><option value="unknown">未知 · 不发送</option><option value="yes">支持 · 允许发送</option><option value="no">不支持 · 禁止发送</option></select></label>)}</div><div className="capability-limits"><div><strong>数值上限（可选）</strong><small>留空表示未知；这不是每次请求的默认值。</small></div><div className="settings-form-grid compact"><label className="field-label">上下文窗口上限<input value={profileDraft.context_window} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, context_window: event.target.value }))} placeholder="例如 128000；留空为未知"/></label><label className="field-label">模型输出上限<input value={profileDraft.max_output_tokens_limit} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, max_output_tokens_limit: event.target.value }))} placeholder="例如 8192；留空为未知"/></label></div></div></div>
+              <div className="parameter-editor"><div className="capability-editor-head"><div><div className="eyebrow">DEFAULT GENERATION PARAMETERS</div><h4>请求默认参数</h4></div></div><p className="capability-help">这里设置每次请求默认发送的值，和上方的“模型能力上限”不是一回事。若某项声明为“不支持”，即使这里填了值也不会发送。</p><div className="settings-form-grid compact"><label className="field-label">Temperature · 温度<input value={profileDraft.temperature} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, temperature: event.target.value }))} placeholder="例如 0.7；留空则不发送"/></label><label className="field-label">Top P · 采样范围<input value={profileDraft.top_p} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, top_p: event.target.value }))} placeholder="例如 1；留空则不发送"/></label><label className="field-label">请求输出 Token 上限<input value={profileDraft.max_output_tokens} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, max_output_tokens: event.target.value }))} placeholder="例如 4096；留空则不发送"/></label><label className="field-label">Reasoning Effort · 推理力度<input value={profileDraft.reasoning_effort} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, reasoning_effort: event.target.value }))} placeholder="仅在声明支持推理时发送"/></label></div><div className="parameter-checks"><label><input type="checkbox" checked={profileDraft.stream} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, stream: event.target.checked }))}/> 默认 Streaming</label><label><input type="checkbox" checked={profileDraft.json_mode} onChange={(event: any) => setProfileDraft(previous => ({ ...previous, json_mode: event.target.checked }))}/> 默认请求 JSON 输出</label></div></div>
               {testResult && <pre className="model-test-result">{testResult}</pre>}
               <div className="model-editor-actions">{profileDraft.id && <button className="quiet-button danger-text" disabled={profileBusy} onClick={() => void deleteProfile()}>归档 Profile</button>}<div><button className="tool-button" disabled={profileBusy} onClick={() => void testProfile()}>{profileBusy ? "处理中…" : "测试连接"}</button><button className="tool-button primary" disabled={profileBusy} onClick={() => void saveProfile()}>{profileBusy ? "保存中…" : "保存 Profile"}</button></div></div>
             </div>
           </div>
+        </section>
+
+        <section className="settings-panel">
+          <div className="settings-panel-head"><div><div className="eyebrow">IMAGE MODELS · INDEPENDENT</div><h2>图像模型</h2><p>与 LLM Profile 分开保存。Studio 只会使用这里选中的 MOSS-Image 目录生成角色图和分镜图；未选择时回退到服务端 <code>studio_image_model</code> 配置。</p></div><button className="tool-button primary" disabled={imageModelBusy} onClick={() => void saveImageModel()}>{imageModelBusy ? "保存中…" : "保存图像模型"}</button></div>
+          <div className="settings-form-grid compact">
+            <label className="field-label">Image Model<select value={imageModelDraft} onChange={(event: any) => setImageModelDraft(event.target.value)}><option value="">使用服务端配置回退</option>{settings.image_models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>从 <code>checkpoints</code> 下识别包含 <code>transformer/</code> 与 <code>vae/</code> 的目录模型；普通单文件 checkpoint 不会出现在这里。</small></label>
+          </div>
+          <div className="settings-legacy-note">当前生效：<code>{settings.image_model || "(未设置)"}</code> · 这里只负责选择图像模型，不会改变文本模型在 GPU device 上的驻留状态。</div>
         </section>
 
         <section className="settings-panel">
@@ -2839,8 +2937,8 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
               <div className="settings-form-grid">
                 <label className="field-label">Profile 名称<input value={embeddingDraft.name} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, name: event.target.value }))} placeholder="例如：OpenAI text-embedding-3-small"/></label>
                 <label className="field-label">Provider<input value={embeddingDraft.provider} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, provider: event.target.value }))} placeholder="openai / custom"/></label>
-                <label className="field-label wide">Base URL<input value={embeddingDraft.base_url} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, base_url: event.target.value }))} placeholder="https://api.openai.com/v1"/></label>
-                <label className="field-label wide">Model ID<input value={embeddingDraft.model_id} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, model_id: event.target.value }))} placeholder="text-embedding-3-small 或任意兼容模型"/></label>
+                <label className="field-label wide">Base URL<input value={embeddingDraft.base_url} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, base_url: event.target.value }))} placeholder="https://api.openai.com/v1 或 https://api.cloudflare.com/client/v4/accounts/.../ai/v1"/><small>填写兼容根地址，不要包含 /embeddings；Cloudflare 原生 /ai/run/... 地址也可直接填写。</small></label>
+                <label className="field-label wide">Model ID<input value={embeddingDraft.model_id} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, model_id: event.target.value }))} placeholder="text-embedding-3-small 或 @cf/qwen/qwen3-embedding-0.6b"/></label>
                 <label className="field-label wide">API Key<div className="secret-input"><input type="password" autoComplete="new-password" value={embeddingDraft.api_key} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, api_key: event.target.value }))} placeholder={embeddingDraft.id ? "留空保留现有密钥" : "可留空用于本地服务"}/>{embeddingDraft.id && <small>{settings.embedding_profiles.find(profile => profile.id === embeddingDraft.id)?.api_key_masked || "未配置密钥"}</small>}</div></label>
                 <label className="field-label">Dimensions<input value={embeddingDraft.dimensions} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, dimensions: event.target.value }))} placeholder="留空由服务返回"/></label>
                 <label className="field-label">Batch Size<input type="number" min={1} max={256} value={embeddingDraft.batch_size} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, batch_size: Number(event.target.value) }))}/></label>
@@ -2848,7 +2946,7 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
                 <label className="switch-row"><input type="checkbox" checked={embeddingDraft.enabled} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, enabled: event.target.checked }))}/><span>启用</span></label>
                 <label className="field-label wide">自定义 Headers（JSON）<textarea rows={3} value={embeddingDraft.headers} onChange={(event: any) => setEmbeddingDraft(previous => ({ ...previous, headers: event.target.value }))}/></label>
               </div>
-              <div className="embedding-test-box"><label className="field-label">测试文本<textarea rows={3} value={embeddingTestText} onChange={(event: any) => setEmbeddingTestText(event.target.value)}/></label><div><button className="tool-button" disabled={embeddingBusy} onClick={() => void testEmbedding()}>发送测试向量</button>{embeddingDraft.id && <button className="quiet-button" disabled={embeddingBusy || settings.default_embedding_profile_id === embeddingDraft.id} onClick={() => void setDefaultEmbedding()}>设为默认 Embedding</button>}</div>{embeddingResult && <pre className="model-test-result">{embeddingResult}</pre>}</div>
+              <div className="embedding-test-box"><label className="field-label">测试文本<textarea rows={3} value={embeddingTestText} onChange={(event: any) => setEmbeddingTestText(event.target.value)}/></label><div><button className="tool-button" disabled={embeddingBusy} onClick={() => void testEmbedding()}>{embeddingBusy ? "处理中…" : "保存并测试"}</button>{embeddingDraft.id && <button className="quiet-button" disabled={embeddingBusy || settings.default_embedding_profile_id === embeddingDraft.id} onClick={() => void setDefaultEmbedding()}>设为默认 Embedding</button>}</div>{embeddingResult && <pre className="model-test-result">{embeddingResult}</pre>}</div>
               <div className="model-editor-actions">{embeddingDraft.id && <button className="quiet-button danger-text" disabled={embeddingBusy} onClick={() => void deleteEmbedding()}>归档 Profile</button>}<button className="tool-button primary" disabled={embeddingBusy} onClick={() => void saveEmbedding()}>{embeddingBusy ? "保存中…" : "保存 Embedding Profile"}</button></div>
             </div>
           </div>
@@ -2856,7 +2954,7 @@ function SettingsWorkspace({ workplace, capabilities, editorFontSize, setEditorF
 
         <ManualAcceptancePanel notify={notify}/>
 
-        <section className="settings-panel local-preferences-panel"><div className="settings-panel-head"><div><div className="eyebrow">LOCAL EDITOR PREFERENCES</div><h2>本地阅读偏好</h2><p>字号和默认封面只影响当前浏览器的阅读体验，不属于服务端创作数据。</p></div></div><div className="settings-form-grid compact"><label className="setting-row"><span><strong>正文字号</strong><small>Adjust manuscript reading size.</small></span><div className="range-control"><input type="range" min="14" max="22" value={editorFontSize} onChange={(event: any) => setEditorFontSize(Number(event.target.value))}/><b>{editorFontSize}px</b></div></label><div className="setting-row cover-setting"><span><strong>新书默认封面</strong><small>Only the initial cover selection.</small></span><div className="color-options">{COVER_PALETTE.map(color => <button key={color.color} aria-label={color.label} title={color.label} className={defaultCover === color.color ? "chosen" : ""} style={{ background: color.color }} onClick={() => setDefaultCover(color.color)}/>)}</div></div></div></section>
+        <section className="settings-panel local-preferences-panel"><div className="settings-panel-head"><div><div className="eyebrow">LOCAL EDITOR PREFERENCES</div><h2>本地阅读偏好</h2><p>正文字号、菜单字号和默认封面只影响当前浏览器，不属于服务端创作数据。</p></div></div><div className="settings-form-grid compact"><label className="setting-row"><span><strong>正文字号</strong><small>Adjust manuscript reading size.</small></span><div className="range-control"><input type="range" min="14" max="22" value={editorFontSize} onChange={(event: any) => setEditorFontSize(Number(event.target.value))}/><b>{editorFontSize}px</b></div></label><label className="setting-row"><span><strong>菜单字号</strong><small>Top navigation, document index and section tabs.</small></span><div className="range-control"><input type="range" min="11" max="18" value={menuFontSize} onChange={(event: any) => setMenuFontSize(Number(event.target.value))}/><b>{menuFontSize}px</b></div></label><div className="setting-row cover-setting"><span><strong>新书默认封面</strong><small>Only the initial cover selection.</small></span><div className="color-options">{COVER_PALETTE.map(color => <button key={color.color} aria-label={color.label} title={color.label} className={defaultCover === color.color ? "chosen" : ""} style={{ background: color.color }} onClick={() => setDefaultCover(color.color)}/>)}</div></div></div></section>
       </>}
     </div>
   </div>;
@@ -3104,6 +3202,7 @@ function App() {
     return stored === "characters" || stored === "scenes" || stored === "assets" || stored === "settings" || stored === "writing" ? stored : "writing";
   });
   const [capabilities, setCapabilities] = React.useState<Capabilities | null>(null);
+  const [modelStatus, setModelStatus] = React.useState<ModelLifecycleStatus | null>(null);
   const [workplaces, setWorkplaces] = React.useState<Workplace[]>([]);
   const [workplace, setWorkplace] = React.useState<Workplace | null>(null);
   const [documents, setDocuments] = React.useState<StudioDocument[]>([]);
@@ -3132,7 +3231,14 @@ function App() {
   const [continuation, setContinuation] = React.useState("");
   const [continueBusy, setContinueBusy] = React.useState(false);
   const [continueError, setContinueError] = React.useState("");
+  const [continueTargetChars, setContinueTargetChars] = React.useState<string>(() => {
+    const saved = Number(localStorage.getItem("khala.studio.continueChars") || 600);
+    return String(clampContinueChars(saved));
+  });
+  const [continueInstruction, setContinueInstruction] = React.useState("");
+  const [continueContext, setContinueContext] = React.useState<{ selected_text: string; context_before: string; context_after: string } | null>(null);
   const [editorFontSize, setEditorFontSize] = React.useState<number>(() => Number(localStorage.getItem("khala.studio.fontSize") || 17));
+  const [menuFontSize, setMenuFontSize] = React.useState<number>(() => Number(localStorage.getItem("khala.studio.menuFontSize") || 13));
   const [defaultCover, setDefaultCover] = React.useState<string>(() => localStorage.getItem("khala.studio.coverColor") || COVER_PALETTE[0].color);
   const [toast, setToast] = React.useState("");
   const [savedRange, setSavedRange] = React.useState<Range | null>(null);
@@ -3191,6 +3297,23 @@ function App() {
       }
     })();
     return () => { alive = false; };
+  }, []);
+
+  React.useEffect(() => {
+    let alive = true;
+    let timer: any = null;
+    async function pollModelStatus() {
+      try {
+        const next = await api<ModelLifecycleStatus>("/model-status");
+        if (alive) setModelStatus(next);
+      } catch {
+        /* Studio remains usable when the optional local-model status is unavailable. */
+      } finally {
+        if (alive) timer = setTimeout(pollModelStatus, 800);
+      }
+    }
+    void pollModelStatus();
+    return () => { alive = false; clearTimeout(timer); };
   }, []);
 
   React.useEffect(() => {
@@ -3551,10 +3674,23 @@ function App() {
     finally { setInspireBusy(false); }
   }
 
+  function openContinuationModal() {
+    if (!workplace || !activeDocument) return;
+    setContinueContext(captureSelection());
+    continuationRef.current = "";
+    setContinuation("");
+    setContinueError("");
+    setContinueBusy(false);
+    setModal("continue");
+  }
+
   async function startContinuation() {
     if (!workplace || !activeDocument) return;
     if (continueAbortRef.current) continueAbortRef.current.abort();
-    const context = captureSelection();
+    const context = continueContext || captureSelection();
+    const targetChars = clampContinueChars(Number(continueTargetChars) || 600);
+    setContinueTargetChars(String(targetChars));
+    localStorage.setItem("khala.studio.continueChars", String(targetChars));
     const controller = new AbortController();
     continueAbortRef.current = controller;
     continuationRef.current = ""; setContinuation(""); setContinueError(""); setContinueBusy(true); setModal("continue");
@@ -3562,7 +3698,8 @@ function App() {
       const response = await fetch(`${API_BASE}/workplaces/${workplace.id}/documents/${activeDocument.id}/ai/continue`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...context,
-          instruction: "Continue naturally from the selected text or cursor, preserving the established character voice and scene context.", max_tokens: 1024 }),
+          instruction: continueInstruction.trim() || "Continue naturally from the selected text or cursor, preserving the established character voice and scene context.",
+          target_chars: targetChars }),
         signal: controller.signal,
       });
       if (!response.ok || !response.body) {
@@ -3702,6 +3839,7 @@ function App() {
   }, [screen, modal, spread, pages, turnDirection]);
 
   function setFontSize(value: number) { const size = Math.max(14, Math.min(22, value)); setEditorFontSize(size); localStorage.setItem("khala.studio.fontSize", String(size)); }
+  function setMenuSize(value: number) { const size = Math.max(11, Math.min(18, value)); setMenuFontSize(size); localStorage.setItem("khala.studio.menuFontSize", String(size)); }
   function setCoverDefault(value: string) { setDefaultCover(value); localStorage.setItem("khala.studio.coverColor", value); }
 
   const maxSpread = Math.max(0, Math.ceil(pages.length / 2) - 1);
@@ -3791,7 +3929,7 @@ function App() {
           <div className="page-head"><span>{`DRAFT V${activeDocument?.revision || 1}`}</span><strong className={`save-indicator ${saveState === "版本冲突" ? "danger" : ""}`}>{saveState}</strong></div>
           <div className="writer-heading">
             <div><div className="eyebrow">THE STORY CONTINUES</div><h1>{activeDocument?.title || "未命名手稿"}</h1><div className="writer-meta">字数 {wordCount.toLocaleString("zh-CN")}　·　{mode === "write" ? "写作中" : "阅读中"}</div></div>
-            {mode === "write" && <div className="writer-tools"><button className="tool-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => setModal("assets")}><Icon name="link"/>文档素材</button><button className="tool-button extract-scene-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => void openSceneExtraction()}><Icon name="scene"/>Extract Scene</button><button className="tool-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => void requestInspiration()}><Icon name="lightbulb"/>给我灵感</button><button className="tool-button primary" onMouseDown={(event: any) => event.preventDefault()} onClick={() => void startContinuation()}><Icon name="sparkle"/>AI 续写</button></div>}
+            {mode === "write" && <div className="writer-tools"><button className="tool-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => setModal("assets")}><Icon name="link"/>文档素材</button><button className="tool-button extract-scene-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => void openSceneExtraction()}><Icon name="scene"/>Extract Scene</button><button className="tool-button" onMouseDown={(event: any) => event.preventDefault()} onClick={() => void requestInspiration()}><Icon name="lightbulb"/>给我灵感</button><button className="tool-button primary" onMouseDown={(event: any) => event.preventDefault()} onClick={openContinuationModal}><Icon name="sparkle"/>AI 续写</button></div>}
           </div>
           <div className="page-body writer-body" style={{ "--editor-font-size": `${editorFontSize}px` } as any}>
             <div key={`${activeDocument?.id}-${rightIndex}`} ref={(element: HTMLDivElement | null) => { editorRefs.current[rightIndex] = element; }} className="manuscript-page" contentEditable={mode === "write"} suppressContentEditableWarning spellCheck={false} data-placeholder="从这里开始写下你的故事……"
@@ -3830,10 +3968,10 @@ function App() {
   }
 
   function renderWorkplace() {
-    return <section className="workplace-screen" style={{ "--editor-font-size": `${editorFontSize}px` } as any}>
+    return <section className="workplace-screen" style={{ "--editor-font-size": `${editorFontSize}px`, "--menu-font-size": `${menuFontSize}px` } as any}>
       <header className="workplace-header"><div className="header-brand"><div className="brand-mark small">K</div><span>KHALA STUDIO</span></div><div className="header-title">{workplace?.title || ""}</div><div className="header-right"><span className="server-state"><i/>LOCAL WORKSPACE</span><button className="close-workspace" onClick={() => void closeWorkplace()}>合上书本</button></div></header>
       {renderSectionNav()}
-      {section === "writing" ? renderWritingSection() : section === "characters" ? <CharactersWorkspace workplace={workplace!} notify={notify} onStartWriting={() => setSection("writing")}/> : section === "scenes" ? <ScenesWorkspace workplace={workplace!} notify={notify} launch={sceneLaunch} onLaunchConsumed={() => setSceneLaunch(null)} onOpenSourceDocument={(documentId) => void openSourceDocument(documentId)} onOpenAsset={(assetId) => { setAssetFocus(assetId); setSection("assets"); }}/> : section === "assets" ? <AssetsWorkspace workplace={workplace!} notify={notify} focusAssetId={assetFocus}/> : section === "settings" ? <SettingsWorkspace workplace={workplace!} capabilities={capabilities} editorFontSize={editorFontSize} setEditorFontSize={setFontSize} defaultCover={defaultCover} setDefaultCover={setCoverDefault} notify={notify}/> : renderPlaceholderSection(section)}
+      {section === "writing" ? renderWritingSection() : section === "characters" ? <CharactersWorkspace workplace={workplace!} notify={notify} onStartWriting={() => setSection("writing")}/> : section === "scenes" ? <ScenesWorkspace workplace={workplace!} notify={notify} launch={sceneLaunch} onLaunchConsumed={() => setSceneLaunch(null)} onOpenSourceDocument={(documentId) => void openSourceDocument(documentId)} onOpenAsset={(assetId) => { setAssetFocus(assetId); setSection("assets"); }}/> : section === "assets" ? <AssetsWorkspace workplace={workplace!} notify={notify} focusAssetId={assetFocus}/> : section === "settings" ? <SettingsWorkspace workplace={workplace!} capabilities={capabilities} editorFontSize={editorFontSize} setEditorFontSize={setFontSize} menuFontSize={menuFontSize} setMenuFontSize={setMenuSize} defaultCover={defaultCover} setDefaultCover={setCoverDefault} notify={notify}/> : renderPlaceholderSection(section)}
       {toast && <div className="toast-message">{toast}</div>}
     </section>;
   }
@@ -3879,10 +4017,14 @@ function App() {
   }
 
   function renderContinueModal() {
-    return <Modal title="AI 续写预览" eyebrow="CONTINUE THE MANUSCRIPT" onClose={() => { if (continueAbortRef.current) continueAbortRef.current.abort(); setContinueBusy(false); setModal(null); }} actions={<><button className="quiet-button" onClick={() => { if (continueAbortRef.current) continueAbortRef.current.abort(); setContinueBusy(false); setModal(null); }}>放弃</button><button className="tool-button" disabled={continueBusy || !!continueError} onClick={() => void startContinuation()}>重新生成</button><button className="confirm-button" disabled={!continuation.trim() || continueBusy || !!continueError} onClick={acceptContinuation}>插入正文</button></>}>
+    const hasContinuation = !!continuation.trim();
+    return <Modal title="AI 续写预览" eyebrow="CONTINUE THE MANUSCRIPT" onClose={() => { if (continueAbortRef.current) continueAbortRef.current.abort(); setContinueBusy(false); setModal(null); }} actions={<><button className="quiet-button" onClick={() => { if (continueAbortRef.current) continueAbortRef.current.abort(); setContinueBusy(false); setModal(null); }}>放弃</button><button className="tool-button" disabled={continueBusy} onClick={() => void startContinuation()}>{continueBusy ? "生成中…" : hasContinuation ? "重新生成" : "开始生成"}</button><button className="confirm-button" disabled={!hasContinuation || continueBusy || !!continueError} onClick={acceptContinuation}>插入正文</button></>}>
       <p className="modal-intro">根据当前章节和光标位置继续创作。生成结果先放在这里，确认后才进入正文。</p>
+      <div className="continuation-instruction-row"><label className="field-label">续写提示<textarea rows={3} value={continueInstruction} disabled={continueBusy} placeholder="例如：让艾琳走进灯塔，气氛更紧张，保留第一人称叙述。" onChange={(event: any) => setContinueInstruction(event.target.value)}/></label><small>留空时只根据正文和光标位置续写；填写后会作为作者指令发送给模型。</small></div>
+      <div className="continuation-length-row"><label className="field-label">目标续写字数<input type="number" min={50} max={3000} step={50} value={continueTargetChars} disabled={continueBusy} onChange={(event: any) => setContinueTargetChars(event.target.value)} onBlur={() => { const normalized = clampContinueChars(Number(continueTargetChars) || 600); setContinueTargetChars(String(normalized)); localStorage.setItem("khala.studio.continueChars", String(normalized)); }}/></label><small>约 {continueTargetChars || "—"} 字；模型会在接近目标时尽量停在自然句末，实际长度可能略有出入。</small></div>
       {continueBusy && <div className="stream-state"><span className="stream-dot"/>正在生成……</div>}
       {continueError && <div className="form-error">{continueError}</div>}
+      {continuation && <div className="continuation-count">已生成约 {countWords(continuation).toLocaleString("zh-CN")} 字</div>}
       <pre className="ai-result continuation-result">{continuation || (continueBusy ? "" : "等待生成内容……")}</pre>
     </Modal>;
   }
@@ -3942,7 +4084,30 @@ function App() {
     return null;
   }
 
+  function renderModelLifecycleBanner() {
+    if (!modelStatus) return null;
+    const transitional = modelStatus.phase === "loading" || modelStatus.phase === "switching" || modelStatus.phase === "unloading" || modelStatus.phase === "error";
+    const imageRunning = modelStatus.phase === "running" && modelStatus.kind === "image";
+    if (!transitional && !imageRunning) return null;
+    const progress = typeof modelStatus.progress === "number" ? Math.max(0, Math.min(100, modelStatus.progress)) : null;
+    const kindLabel = modelStatus.kind === "image" ? "图像模型" : "文本模型";
+    const switching = modelStatus.phase === "switching" && modelStatus.current_model;
+    const elapsed = transitional && modelStatus.started_at ? Math.max(0, Math.floor(Date.now() / 1000 - modelStatus.started_at)) : null;
+    return <div className={`model-lifecycle-banner ${modelStatus.phase}`} data-phase={modelStatus.phase} role="status" aria-live="polite">
+      <span className="model-lifecycle-spinner" aria-hidden="true"/>
+      <div className="model-lifecycle-copy">
+        <strong>{modelStatus.message || "正在处理模型"}</strong>
+        <small>{kindLabel}{switching ? ` · ${modelStatus.current_model} → ${modelStatus.target_model || "—"}` : modelStatus.target_model ? ` · ${modelStatus.target_model}` : ""}{elapsed !== null ? ` · ${elapsed}s` : ""}</small>
+        <div className={`model-lifecycle-progress ${progress === null ? "indeterminate" : "determinate"}`} role="progressbar" aria-label={modelStatus.message || "模型进度"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress ?? undefined}>
+          <span style={progress === null ? undefined : { width: `${progress}%` }}/>
+        </div>
+      </div>
+      {progress !== null && <b>{progress}%</b>}
+    </div>;
+  }
+
   return <div className="khala-app">
+    {renderModelLifecycleBanner()}
     {(screen === "shelf" || screen === "loading") && renderBookshelf()}
     {(screen === "opening" || screen === "closing") && renderOpening()}
     {screen === "workplace" && renderWorkplace()}

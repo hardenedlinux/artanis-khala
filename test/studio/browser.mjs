@@ -41,6 +41,24 @@ async function main() {
     await page.goto(`${baseURL}/studio`, { waitUntil: "networkidle" });
     await page.locator(".book-card", { hasText: workplace.title }).click();
     await page.getByRole("navigation", { name: "Workplace sections" }).waitFor();
+    await page.getByRole("button", { name: "AI 续写" }).click();
+    await page.getByRole("button", { name: "开始生成" }).waitFor();
+    check("browser-continuation-waits-for-explicit-start", await page.locator(".stream-state").count() === 0);
+    const continuationInstruction = page.getByLabel("续写提示");
+    await continuationInstruction.fill("Make the next beat quieter and more ominous.");
+    check("browser-continuation-instruction", await continuationInstruction.inputValue() === "Make the next beat quieter and more ominous.");
+    const continuationTarget = page.getByLabel("目标续写字数");
+    await continuationTarget.waitFor();
+    await continuationTarget.fill("120");
+    check("browser-continuation-target-chars", await continuationTarget.inputValue() === "120");
+    await page.getByRole("button", { name: "开始生成" }).click();
+    await page.waitForFunction(() => {
+      const button = Array.from(document.querySelectorAll("button"))
+        .find(item => item.textContent?.trim() === "插入正文");
+      return !!button && !button.disabled;
+    }, null, { timeout: 10000 });
+    check("browser-continuation-explicit-start", await page.getByRole("button", { name: "插入正文" }).isEnabled());
+    await page.getByRole("button", { name: "放弃" }).click();
     await page.getByRole("button", { name: /^角色\s*CHARACTERS$/ }).click();
     await page.getByRole("heading", { name: "角色工作室" }).waitFor();
 

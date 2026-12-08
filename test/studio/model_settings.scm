@@ -12,6 +12,18 @@
 (define db-path "/tmp/khala-studio-model-settings.sqlite3")
 (define secrets-path "/tmp/khala-studio-model-settings-secrets.json")
 (define assets-dir "/tmp/khala-studio-model-settings-assets")
+(define models-dir "/tmp/khala-studio-model-settings-models")
+(define checkpoints-dir (string-append models-dir "/checkpoints"))
+(define image-model-dir (string-append checkpoints-dir "/MOSS-Image-SFT"))
+
+(unless (file-exists? models-dir) (mkdir models-dir))
+(unless (file-exists? checkpoints-dir) (mkdir checkpoints-dir))
+(unless (file-exists? image-model-dir) (mkdir image-model-dir))
+(for-each
+ (lambda (name)
+   (let ((path (string-append image-model-dir "/" name)))
+     (unless (file-exists? path) (mkdir path))))
+ '("transformer" "vae"))
 
 (define (cleanup)
   (for-each (lambda (path)
@@ -53,14 +65,44 @@
            ((studio_db) (cons 'studio_db db-path))
            ((studio_secrets_file) (cons 'studio_secrets_file secrets-path))
            ((studio_assets_dir) (cons 'studio_assets_dir assets-dir))
+           ((models_root) (cons 'models_root models-dir))
            ((engine) (cons 'engine "fake"))
            ((studio_model) (cons 'studio_model "fake"))
+           ((studio_image_model) (cons 'studio_image_model ""))
            (else entry)))
        (load-config)))
 
-(check 'fresh-schema (= 8 (db:studio-schema-version config)))
+(check 'fresh-schema (= 9 (db:studio-schema-version config)))
 
 (define initial-settings (studio-model-settings config))
+(check 'image-models-discovered
+       (find (lambda (model)
+               (equal? (assoc-ref model "id") "MOSS-Image-SFT"))
+             (vector->list (assoc-ref initial-settings "image_models"))))
+(check 'image-model-initially-unset
+       (no-setting? (assoc-ref initial-settings "image_model")))
+
+(define image-settings
+  (studio-update-image-model!
+   config (list (cons "model" "MOSS-Image-SFT"))))
+(check 'image-model-saved
+       (equal? (assoc-ref image-settings "image_model") "MOSS-Image-SFT"))
+(check 'image-model-persisted
+       (equal? (db:studio-get-setting config "studio_image_model")
+               "MOSS-Image-SFT"))
+(check 'invalid-image-model-rejected
+       (let ((error (api-error
+                     (lambda ()
+                       (studio-update-image-model!
+                        config (list (cons "model" "missing-image-model")))))))
+         (and error (= 422 (car error))
+              (equal? "INVALID_IMAGE_MODEL" (cadr error)))))
+(check 'image-model-cleared
+       (no-setting?
+        (assoc-ref (studio-update-image-model!
+                    config (list (cons "model" 'null)))
+                   "image_model")))
+
 (define legacy-id (assoc-ref initial-settings "default_llm_profile_id"))
 (check 'legacy-model-migrated
        (and legacy-id
@@ -471,6 +513,40 @@
                     "https://embedding.test/v1/embeddings")
             (= (assoc-ref embedding-body "dimensions") 3)
             (equal? (assoc-ref embedding-body "input") (vector "hello"))))
+(define cloudflare-embedding-request
+  (provider:studio-build-embedding-request
+   (list (cons 'protocol "openai-embeddings")
+         (cons 'base_url "https://api.cloudflare.com/client/v4/accounts/account/ai/run/@cf/qwen/qwen3-embedding-0.6b")
+         (cons 'model_id "@cf/qwen/qwen3-embedding-0.6b")
+         (cons 'api_key "embedding-key")
+         (cons 'dimensions 3)
+         (cons 'custom_headers "{}"))
+   "hello"))
+(define cloudflare-embedding-body (json-body cloudflare-embedding-request))
+(check 'cloudflare-native-embedding-request
+       (and (equal? (assoc-ref cloudflare-embedding-request 'url)
+                    "https://api.cloudflare.com/client/v4/accounts/account/ai/run/@cf/qwen/qwen3-embedding-0.6b")
+            (equal? (assoc-ref cloudflare-embedding-body "text") (vector "hello"))
+            (not (assoc-ref cloudflare-embedding-body "model"))
+            (not (assoc-ref cloudflare-embedding-body "dimensions"))))
+(define explicit-embedding-request
+  (provider:studio-build-embedding-request
+   (list (cons 'protocol "openai-embeddings")
+         (cons 'base_url "https://embedding.test/v1/embeddings")
+         (cons 'model_id "embedding-test")
+         (cons 'api_key "embedding-key")
+         (cons 'custom_headers "{}"))
+   "hello"))
+(check 'embedding-endpoint-not-doubled
+       (equal? (assoc-ref explicit-embedding-request 'url)
+               "https://embedding.test/v1/embeddings"))
+(check 'embedding-response-shapes
+       (and (equal? (provider:studio-embedding-response-vector
+                     (json-string->scm "{\"data\":[{\"embedding\":[0.1,0.2]}]}"))
+                    (list 0.1 0.2))
+            (equal? (provider:studio-embedding-response-vector
+                     (json-string->scm "{\"result\":{\"data\":[[0.3,0.4]],\"shape\":[1,2]},\"success\":true}"))
+                    (list 0.3 0.4))))
 (check 'embedding-vector-validation
        (and (equal? (provider:studio-validate-embedding-vector
                      (list 0.1 0.2 0.3) 3)
@@ -497,6 +573,8 @@
 (check 'embedding-profile-secret-masked
        (and (assoc-ref embedding-profile "api_key_configured")
             (not (assoc-ref embedding-profile "api_key"))))
+(check 'empty-custom-headers-serialize-as-object
+       (equal? (json-encode (assoc-ref embedding-profile "custom_headers")) "{}"))
 (define embedding-id (assoc-ref embedding-profile "id"))
 (define routed-settings
   (studio-update-model-routing!

@@ -368,11 +368,46 @@
    "CREATE INDEX IF NOT EXISTS studio_scenes_source_document
       ON studio_scenes(source_document_id, created_at DESC)"))
 
+(define migration-9
+  (list
+   "CREATE TABLE studio_model_profiles_v9 (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+      provider TEXT NOT NULL DEFAULT 'custom',
+      protocol TEXT NOT NULL CHECK(protocol IN
+        ('openai-compatible', 'gemini-native', 'anthropic-messages', 'fake',
+         'sonicboom')),
+      base_url TEXT NOT NULL DEFAULT '',
+      model_id TEXT NOT NULL DEFAULT '',
+      custom_headers TEXT NOT NULL DEFAULT '{}',
+      timeout_seconds INTEGER NOT NULL DEFAULT 60
+        CHECK(timeout_seconds BETWEEN 1 AND 300),
+      parameters TEXT NOT NULL DEFAULT '{}',
+      capabilities TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      archived_at TEXT
+    )"
+   "INSERT INTO studio_model_profiles_v9
+      (id, name, provider, protocol, base_url, model_id, custom_headers,
+       timeout_seconds, parameters, capabilities, enabled, created_at,
+       updated_at, archived_at)
+    SELECT id, name, provider, protocol, base_url, model_id, custom_headers,
+           timeout_seconds, parameters, capabilities, enabled, created_at,
+           updated_at, archived_at
+      FROM studio_model_profiles"
+   "DROP TABLE studio_model_profiles"
+   "ALTER TABLE studio_model_profiles_v9 RENAME TO studio_model_profiles"
+   "CREATE INDEX IF NOT EXISTS studio_model_profiles_active
+      ON studio_model_profiles(archived_at, updated_at DESC)"))
+
 (define (migrations)
   (list (cons 1 migration-1) (cons 2 migration-2)
         (cons 3 migration-3) (cons 4 migration-4)
         (cons 5 migration-5) (cons 6 migration-6)
-        (cons 7 migration-7) (cons 8 migration-8)))
+        (cons 7 migration-7) (cons 8 migration-8)
+        (cons 9 migration-9)))
 
 (define (studio-now)
   (strftime "%Y-%m-%dT%H:%M:%SZ" (gmtime (current-time))))
@@ -494,9 +529,11 @@
     (let ((db (dbi-open "sqlite3" path)))
       (dynamic-wind
         (lambda ()
-          (query db "PRAGMA foreign_keys = ON")
+          ;; Migrations may rebuild a table. SQLite ignores foreign_keys inside
+          ;; a transaction, so leave it off until the schema is current.
           (query db "PRAGMA busy_timeout = 5000")
-          (ensure-schema! db))
+          (ensure-schema! db)
+          (query db "PRAGMA foreign_keys = ON"))
         (lambda () (proc db))
         (lambda () (dbi-close db))))))
 

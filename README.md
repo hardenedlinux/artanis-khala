@@ -74,6 +74,22 @@ To listen on a LAN interface:
 art work -h 0.0.0.0 -p 3000
 ```
 
+For a one-command Studio launch that loads the local SonicBoom environment,
+generates a runtime config, and listens on `0.0.0.0:3000`:
+
+```sh
+./tools/start-studio.sh
+```
+
+The listen address can be overridden with `-h HOST` and `-p PORT`:
+
+```sh
+./tools/start-studio.sh -h 127.0.0.1 -p 3001
+```
+
+Use `--restart` to replace the previously started instance, or `--foreground`
+to keep the server attached to the current terminal.
+
 Khala does not currently provide authentication. Do not expose it directly to
 an untrusted network.
 

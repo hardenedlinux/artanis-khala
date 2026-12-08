@@ -67,6 +67,8 @@ GUILE_AUTO_COMPILE=1 XDG_CACHE_HOME="$cache_dir" GUILE_LOAD_PATH="$root/lib:$roo
   guile "$root/test/studio/visual_consistency.scm"
 GUILE_AUTO_COMPILE=1 XDG_CACHE_HOME="$cache_dir" GUILE_LOAD_PATH="$root/lib:$root" \
   guile "$root/test/studio/model_settings.scm"
+GUILE_AUTO_COMPILE=1 XDG_CACHE_HOME="$cache_dir" GUILE_LOAD_PATH="$root/lib:$root" \
+  guile "$root/test/studio/model_lifecycle.scm"
 
 start_server
 KHALA_STUDIO_TEST_PORT="$port" KHALA_STUDIO_STATE="$state" \

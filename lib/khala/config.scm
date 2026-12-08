@@ -21,6 +21,7 @@
     (studio_assets_dir . "var/studio-assets")
     (studio_asset_max_bytes . 4194304)
     (studio_model . "")
+    (studio_image_model . "")
     (extra_model_paths . "")
     (mirror . "auto")
     (download_threads . 4)

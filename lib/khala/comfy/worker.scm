@@ -109,7 +109,8 @@
          (image-capabilities (engine-image-capabilities engine-name))
          (accepts-references
           (and (assq-ref image-capabilities 'reference_images) #t))
-         (configured (or (config-ref config 'studio_model)
+         (configured (or (config-ref config 'studio_image_model)
+                         (config-ref config 'studio_model)
                          (config-ref config 'default_model) ""))
          (model (and (string? configured) (not (string-null? configured))
                      configured))

@@ -14,6 +14,7 @@
              (app models studio)
              (khala config)
              (khala json)
+             (khala model-lifecycle)
              ((khala studio persistence) #:select (studio-new-id)))
 
 (define config (load-config))
@@ -223,6 +224,7 @@
                             `(("run_id" . ,run-id)
                               ("model" . ,model)
                               ("profile_id" . ,(if profile-id profile-id 'null))
+                              ("target_chars" . ,(or (assoc-ref prepared 'target_chars) 'null))
                               ("protocol" . ,(or (assoc-ref prepared 'protocol)
                                                  (assoc-ref config 'engine))))))
            (studio-run-ai
@@ -276,6 +278,9 @@
 (get "/studio/api/v1/capabilities"
      (lambda _ (api-handler (lambda () (reply-success (studio-capabilities config))))))
 
+(get "/studio/api/v1/model-status"
+     (lambda _ (api-handler (lambda () (reply-success (model-lifecycle-status))))))
+
 (get "/studio/api/v1/settings"
      (lambda _ (api-handler (lambda () (reply-success (studio-model-settings config))))))
 
@@ -324,6 +329,12 @@
        (api-handler
         (lambda ()
           (reply-success (studio-update-model-routing! config (body-json rc)))))))
+
+(put "/studio/api/v1/settings/image-model"
+     (lambda (rc)
+       (api-handler
+        (lambda ()
+          (reply-success (studio-update-image-model! config (body-json rc)))))))
 
 (post "/studio/api/v1/settings/embedding-profiles"
       (lambda (rc)

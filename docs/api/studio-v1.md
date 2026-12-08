@@ -20,6 +20,7 @@ studio_assets_dir = var/studio-assets
 studio_asset_max_bytes = 4194304
 studio_secrets_file = var/studio-secrets.json
 studio_model =
+studio_image_model =
 ```
 
 - `studio_db` is the Studio SQLite path. Missing parent directories are created.
@@ -32,11 +33,14 @@ studio_model =
 - `studio_model` optionally selects the default writing model. If it is empty,
   the first installed LLM is used; the fake engine falls back to the built-in
   `fake` model.
+- `studio_image_model` optionally selects a MOSS-Image directory under
+  `<models_root>/checkpoints`. The Settings UI can override it in SQLite without
+  editing the config file; the SQLite value takes precedence.
 - The existing `engine` setting selects the adapter. Supported values are
   `fake` and `sonicboom`; Studio does not introduce another inference backend.
 
 The database is initialized on first use and runs migrations through version
-`8`. The schema includes:
+`9`. The schema includes:
 
 - `studio_schema_migrations`
 - `studio_workplaces`
@@ -76,6 +80,13 @@ trace columns: `source_document_id`, `source_document_version_id`,
 `source_selection_start`, and `source_selection_end`. It also adds an index on
 the source document. Historical Scene source snapshots are records, not live
 copies of the Writing Document, and are never automatically resynchronized.
+
+Migration `9` extends the Model Profile protocol constraint with `sonicboom`.
+This protocol uses `base_url = "local://sonicboom"` and resolves GGUF models
+from `<models_root>/llm`, or directly below `models_root` when that directory
+already contains the GGUF files; it does not make a network request. The
+independent image model selection is stored in `studio_model_settings` under
+the key `studio_image_model`.
 
 `studio_assets` stores Asset metadata and a server-generated `storage_key`, but
 never stores a client-supplied filesystem path. File bytes live beneath
@@ -136,6 +147,8 @@ Supported text protocols are:
   compatible endpoints.
 - `gemini-native`: Google Gemini `generateContent` / `streamGenerateContent`.
 - `anthropic-messages`: Anthropic Messages API.
+- `sonicboom`: local SonicBoom GGUF inference with
+  `base_url = "local://sonicboom"`; no external API is contacted.
 - `fake`: the existing Khala fake engine, for deterministic local tests.
 
 Provider presets are returned by `GET /settings`. They are convenience
@@ -150,9 +163,11 @@ curl --noproxy '*' http://127.0.0.1:3000/studio/api/v1/settings
 ```
 
 The response contains `llm_profiles`, `embedding_profiles`,
-`default_llm_profile_id`, `default_embedding_profile_id`,
-`task_assignments`, `provider_presets`, `protocols`, `tasks`, and legacy
-engine/model fallback information.
+`default_llm_profile_id`, `default_embedding_profile_id`, `image_model`,
+`image_models`, `task_assignments`, `provider_presets`, `protocols`, `tasks`,
+and legacy engine/model fallback information. `image_models` is discovered from
+`<models_root>/checkpoints`: only directories containing both `transformer/` and
+`vae/` (the MOSS-Image layout) are offered.
 
 Create an OpenAI-compatible Model Profile. `api_key` is write-only:
 
@@ -236,13 +251,72 @@ metadata or responses for diagnosis. Disabling a profile transactionally clears
 any task assignments and global default that referenced it, so the settings UI
 never displays a disabled profile as the model that will actually run.
 
+### Image Models
+
+Image generation has its own model setting and does not use an LLM Profile.
+`image_model` is the effective selection: the SQLite setting when present,
+otherwise the server's `studio_image_model` configuration. Choose an installed
+MOSS-Image directory, or send `null`/an empty string to clear the SQLite override
+and fall back to the config file:
+
+```sh
+curl --noproxy '*' -X PUT http://127.0.0.1:3000/studio/api/v1/settings/image-model \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"MOSS-Image-SFT"}'
+```
+
+The response is the updated Settings document. A name that is not an installed
+MOSS-Image directory returns HTTP `422` `INVALID_IMAGE_MODEL`. The selected
+image model is used for both Character Artwork and Storyboard generation and is
+recorded in Asset `generation_metadata.model`. This setting only chooses the
+image model. Choosing a different text or image model switches local residency:
+Khala releases the old model before loading the new one.
+
+### Local Model Lifecycle
+
+Local SonicBoom models stay resident until another model is requested. Repeated
+writing, continuation, character, scene and storyboard requests that resolve to
+the same LLM reuse the loaded model; each LLM request creates and frees its own
+session. Switching to another LLM, or between text and image generation, first
+releases the old model and then loads the new one. Cancellation frees the
+request session but keeps the model resident.
+
+All local load, run, switch and release operations are serialized. The frontend
+shows a switching banner while a model is being replaced. Poll the current
+state with:
+
+```sh
+curl --noproxy '*' http://127.0.0.1:3000/studio/api/v1/model-status
+```
+
+The response is:
+
+```json
+{"data":{
+  "phase":"ready",
+  "kind":"llm",
+  "current_model":"Huihui:Qwen3.6-35B-A3B-abliterated-ggml-model-Q5_K",
+  "target_model":"Huihui:Qwen3.6-35B-A3B-abliterated-ggml-model-Q5_K",
+  "message":"模型已加载，可继续使用",
+  "progress":null,
+  "resident":true,
+  "started_at":1765000000,
+  "updated_at":1765000003
+}}
+```
+
+`phase` is one of `idle`, `loading`, `switching`, `running`, `ready`,
+`unloading`, or `error`. `progress` is `null` while the total is indeterminate,
+or an integer percentage during image generation. `resident` reports whether a
+model currently occupies the local inference slot.
+
 ### Embeddings
 
 Embedding configuration is independent from all LLM profiles and task routing.
-It currently supports the OpenAI-compatible Embeddings API only. The default
-Embedding profile does not affect normal Writing, Characters, or Scenes. If no
-profile exists, features that require semantic retrieval must report that
-embedding is not configured.
+It supports the OpenAI-compatible Embeddings API and Cloudflare Workers AI
+native `/ai/run/<model>` embedding URLs. The default Embedding profile does not
+affect normal Writing, Characters, or Scenes. If no profile exists, features
+that require semantic retrieval must report that embedding is not configured.
 
 ```sh
 curl --noproxy '*' -X POST http://127.0.0.1:3000/studio/api/v1/settings/embedding-profiles \
@@ -272,8 +346,27 @@ curl --noproxy '*' -X PUT http://127.0.0.1:3000/studio/api/v1/settings/embedding
 curl --noproxy '*' -X DELETE http://127.0.0.1:3000/studio/api/v1/settings/embedding-profiles/$EMBEDDING_PROFILE_ID
 ```
 
+For Cloudflare Workers AI, use either the OpenAI-compatible base URL:
+
+```text
+base_url: https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1
+model_id: @cf/qwen/qwen3-embedding-0.6b
+```
+
+or the native model URL:
+
+```text
+base_url: https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/run/@cf/qwen/qwen3-embedding-0.6b
+model_id: @cf/qwen/qwen3-embedding-0.6b
+```
+
+A base URL already ending in `/embeddings` is used as-is. Native Cloudflare
+responses (`result.data`) and OpenAI-shaped responses (`data[].embedding`) are
+both accepted.
+
 Test sends a small text, validates a numeric vector, checks the configured
-dimension when supplied, and reports the actual model and dimensions:
+dimension when supplied, and reports the actual model and dimensions. The
+Settings UI saves the current draft before testing it:
 
 ```sh
 curl --noproxy '*' -X POST http://127.0.0.1:3000/studio/api/v1/settings/embedding-profiles/$EMBEDDING_PROFILE_ID/test \
@@ -574,6 +667,8 @@ curl --noproxy '*' -X POST http://127.0.0.1:3000/studio/api/v1/workplaces/$WORKP
 
 Generate one still image. The existing `engine-run-t2i` adapter is used through
 `comfy-render-image!`; this endpoint does not introduce another image engine.
+The selected `image_model` is passed to the adapter when the engine is
+SonicBoom.
 The finished PNG is stored in the existing Asset library, linked to the
 Character, and annotated in `generation_metadata` with artwork type, Character
 ID, Outfit ID, model information and the final prompt:
@@ -881,7 +976,8 @@ can be verified without a GPU.
 
 The endpoint runs synchronously through the same `engine-run-t2i` adapter used
 by the ComfyUI worker, without submitting a queue item or starting a worker.
-With `engine = fake`, a deterministic PNG is returned for demos and tests.
+It uses the `image_model` selected in Settings. With `engine = fake`, a
+deterministic PNG is returned for demos and tests.
 If the configured image service is unavailable the API returns `503`
 `IMAGE_SERVICE_UNAVAILABLE`; a failed generation returns `502`
 `GENERATION_FAILED` and leaves the Storyboard and Scene intact. There is no
@@ -1243,14 +1339,19 @@ Stream a candidate continuation:
 curl --noproxy '*' -N -X POST \
   http://127.0.0.1:3000/studio/api/v1/workplaces/$WORKPLACE_ID/documents/$DOCUMENT_ID/ai/continue \
   -H 'Content-Type: application/json' \
-  -d '{"model":"fake","selected_text":"","context_before":"The text preceding the cursor...","context_after":"","instruction":"Continue this scene with restrained emotional tension.","max_tokens":1024}'
+  -d '{"model":"fake","selected_text":"","context_before":"The text preceding the cursor...","context_after":"","instruction":"Continue this scene with restrained emotional tension.","target_chars":600}'
 ```
+
+`target_chars` is the requested approximate continuation length, from 50 to
+3000 characters. It is included in the prompt and converted to a bounded token
+budget. The legacy `max_tokens` field remains accepted as an explicit budget
+override, but its maximum is 4096 tokens.
 
 Events:
 
 ```text
 event: meta
-data: {"run_id":"uuid","model":"fake","profile_id":null,"protocol":"fake"}
+data: {"run_id":"uuid","model":"fake","profile_id":null,"target_chars":600,"protocol":"fake"}
 
 event: token
 data: {"text":"The next generated text"}

@@ -1,7 +1,7 @@
 ;; Protocol adapters for Studio Model Profiles.
 ;;
 ;; This module constructs requests for the three explicitly supported LLM
-;; protocols and the OpenAI-compatible embeddings protocol. It does not own
+;; protocols and OpenAI-compatible / Cloudflare-native embeddings. It does not own
 ;; model selection: task routing and profile persistence live in the Studio
 ;; model. The fake protocol delegates to the existing Khala fake engine so all
 ;; automated tests exercise the same on-token contract as Writing.
@@ -15,6 +15,7 @@
   #:use-module (srfi srfi-1)
   #:use-module (srfi srfi-13)
   #:use-module (khala engine llm-fake)
+  #:use-module ((khala engine llm-sonicboom) #:prefix sb:)
   #:use-module (khala json)
   #:export (studio-provider-presets
             studio-protocol-options
@@ -25,6 +26,7 @@
             studio-build-embedding-request
             studio-chat-with-profile
             studio-embedding-with-profile
+            studio-embedding-response-vector
             studio-discover-profile-models
             studio-validate-embedding-vector))
 
@@ -157,6 +159,11 @@
      (label . "Fake Engine (testing)")
      (supports_model_list . #t)
      (supports_streaming . #t)
+     (supports_json . #t))
+    ("sonicboom"
+     (label . "SonicBoom Local")
+     (supports_model_list . #t)
+     (supports_streaming . #t)
      (supports_json . #t))))
 
 (define studio-provider-presets
@@ -188,7 +195,9 @@
     ("custom-anthropic" (name . "Custom Anthropic-compatible")
      (protocol . "anthropic-messages") (base_url . "") (model_id . ""))
     ("fake" (name . "Fake Engine") (protocol . "fake")
-     (base_url . "fake://local") (model_id . "fake"))))
+     (base_url . "fake://local") (model_id . "fake"))
+    ("sonicboom" (name . "SonicBoom (local)") (protocol . "sonicboom")
+     (base_url . "local://sonicboom") (model_id . ""))))
 
 (define (system-message? message)
   (equal? (object-ref message "role") "system"))
@@ -322,6 +331,9 @@
      ((equal? protocol "fake")
       `((protocol . "fake") (model . ,model) (stream . #f)
         (messages . ,messages) (options . ,options)))
+     ((equal? protocol "sonicboom")
+      `((protocol . "sonicboom") (model . ,model) (stream . #f)
+        (messages . ,messages) (options . ,options)))
      ((equal? protocol "openai-compatible")
       (let ((headers (request-headers
                       profile
@@ -377,22 +389,34 @@
       (provider-fail "PROTOCOL_ERROR"
                      (format #f "Unsupported model protocol: ~a" protocol))))))
 
+(define (cloudflare-native-embedding-url? base)
+  (and (string-contains base "/ai/run/") #t))
+
+(define (embedding-endpoint base)
+  (cond ((string-suffix? "/embeddings" base) base)
+        ((cloudflare-native-embedding-url? base) base)
+        (else (join-url base "/embeddings"))))
+
 (define* (studio-build-embedding-request profile text #:key (dimensions #f))
   (let* ((base (profile-string profile 'base_url ""))
          (model (profile-string profile 'model_id ""))
          (api-key (profile-string profile 'api_key ""))
+         (native? (cloudflare-native-embedding-url? base))
          (headers (request-headers
                    profile
                    (append '("content-type: application/json")
                            (if (string-null? api-key) '()
                                (list (header-pair "authorization"
                                                   (string-append "Bearer " api-key)))))))
-         (body (list (cons "model" model) (cons "input" (if (list? text) text (list text)))))
+         (body (if native?
+                   (list (cons "text" (if (list? text) text (list text))))
+                   (list (cons "model" model)
+                         (cons "input" (if (list? text) text (list text))))))
          (dimensions (or dimensions (assoc-ref profile 'dimensions))))
-    (when (and dimensions (> dimensions 0))
+    (when (and (not native?) dimensions (> dimensions 0))
       (set! body (object-set body "dimensions" dimensions)))
     `((method . "POST")
-      (url . ,(join-url base "/embeddings"))
+      (url . ,(embedding-endpoint base))
       (headers . ,headers)
       (body . ,(json-encode (json-normalize body)))
       (model . ,model))))
@@ -412,8 +436,9 @@
         (and (string? message) (substring message 0 (min 300 (string-length message))))))
     (lambda _ #f)))
 
-(define* (studio-http-json request #:key (accept 200))
-  (let ((handle (curl-easy-init)))
+(define* (studio-http-json request #:key (accept '(200)))
+  (let ((handle (curl-easy-init))
+        (accepted (if (list? accept) accept (list accept))))
     (dynamic-wind
       (lambda ()
         (curl-easy-setopt handle 'url (assoc-ref request 'url))
@@ -442,7 +467,7 @@
              ((>= code 500) (provider-fail "PROVIDER_ERROR"
                                             (or (http-error-message text)
                                                 "Provider server error")))
-             ((not (member code accept))
+             ((not (member code accepted))
               (provider-fail "PROTOCOL_ERROR"
                              (or (http-error-message text)
                                  (format #f "Provider returned HTTP ~a" code))))
@@ -521,71 +546,99 @@
       (completion_tokens . ,(or (assoc-ref result 'eval_count) 0))
       (done . ,(assoc-ref result 'done)))))
 
+(define (sonicboom-chat profile messages options on-token cancelled?)
+  (let ((result (sb:engine-chat (profile-string profile 'model_id "")
+                                messages options
+                                #:on-token on-token
+                                #:cancelled? cancelled?)))
+    `((text . ,(or (assoc-ref result 'text) ""))
+      (prompt_tokens . ,(or (assoc-ref result 'prompt_eval_count) 0))
+      (completion_tokens . ,(or (assoc-ref result 'eval_count) 0))
+      (done . ,(assoc-ref result 'done)))))
+
 (define* (studio-chat-with-profile profile messages options
                                    #:key (on-token (lambda (_) #t))
                                    (cancelled? (lambda () #f)))
   (let* ((request (studio-build-chat-request profile messages options))
          (protocol (assoc-ref request 'protocol)))
-    (if (equal? protocol "fake")
-        (fake-chat profile messages options on-token cancelled?)
-        (let* ((request (append request
-                                `((timeout . ,(or (assoc-ref profile 'timeout_seconds) 60))
-                                  (connect_timeout . 15))))
-               (response (studio-http-json request))
-               (text (cdr response)))
-          (with-provider-errors
-            (lambda ()
-              (if (assoc-ref request 'stream)
-                  (let ((collected '()))
-                    (parse-sse
-                     text
-                     (lambda (value)
-                       (unless (cancelled?)
-                         (let ((token
-                                (case (string->symbol protocol)
-                                  ((openai-compatible) (openai-stream-text value))
-                                  ((gemini-native) (gemini-stream-text value))
-                                  ((anthropic-messages) (anthropic-stream-text value))
-                                  (else ""))))
-                           (unless (string-null? token)
-                             (set! collected (cons token collected))
-                             (on-token token))))))
-                    `((text . ,(string-concatenate (reverse collected)))
-                      (prompt_tokens . 0) (completion_tokens . ,(length collected))
-                      (done . ,(not (cancelled?))))))
-                  (let* ((value (json-string->scm text))
-                         (content
-                          (case (string->symbol protocol)
-                            ((openai-compatible) (openai-message-text value))
-                            ((gemini-native) (gemini-stream-text value))
-                            ((anthropic-messages) (anthropic-message-text value))
-                            (else ""))))
-                    (unless (string-null? content) (on-token content))
-                    `((text . ,content)
-                      (prompt_tokens . ,(usage-number value
-                                                       '("prompt_tokens" "promptTokenCount"
-                                                         "input_tokens")))
-                      (completion_tokens . ,(usage-number value
-                                                           '("completion_tokens"
-                                                             "candidatesTokenCount"
-                                                             "output_tokens")))
-                      (done . ,(not (cancelled?)))))))))))
+    (cond
+     ((equal? protocol "fake")
+      (fake-chat profile messages options on-token cancelled?))
+     ((equal? protocol "sonicboom")
+      (sonicboom-chat profile messages options on-token cancelled?))
+     (else
+      (let* ((request (append request
+                              `((timeout . ,(or (assoc-ref profile 'timeout_seconds) 60))
+                                (connect_timeout . 15))))
+             (response (studio-http-json request))
+             (text (cdr response)))
+        (with-provider-errors
+          (lambda ()
+            (if (assoc-ref request 'stream)
+                (let ((collected '()))
+                  (parse-sse
+                   text
+                   (lambda (value)
+                     (unless (cancelled?)
+                       (let ((token
+                              (case (string->symbol protocol)
+                                ((openai-compatible) (openai-stream-text value))
+                                ((gemini-native) (gemini-stream-text value))
+                                ((anthropic-messages) (anthropic-stream-text value))
+                                (else ""))))
+                         (unless (string-null? token)
+                           (set! collected (cons token collected))
+                           (on-token token))))))
+                  `((text . ,(string-concatenate (reverse collected)))
+                    (prompt_tokens . 0) (completion_tokens . ,(length collected))
+                    (done . ,(not (cancelled?))))))
+                (let* ((value (json-string->scm text))
+                       (content
+                        (case (string->symbol protocol)
+                          ((openai-compatible) (openai-message-text value))
+                          ((gemini-native) (gemini-stream-text value))
+                          ((anthropic-messages) (anthropic-message-text value))
+                          (else ""))))
+                  (unless (string-null? content) (on-token content))
+                  `((text . ,content)
+                    (prompt_tokens . ,(usage-number value
+                                                     '("prompt_tokens" "promptTokenCount"
+                                                       "input_tokens")))
+                    (completion_tokens . ,(usage-number value
+                                                         '("completion_tokens"
+                                                           "candidatesTokenCount"
+                                                           "output_tokens")))
+                    (done . ,(not (cancelled?))))))))))))
+
+(define (json-array->list value)
+  (cond ((vector? value) (vector->list value))
+        ((list? value) value)
+        (else '())))
 
 (define (validate-vector value dimensions)
-  (unless (and (list? value) (pair? value))
-    (provider-fail "EMBEDDING_INVALID"
-                   "Embedding response did not contain a vector"))
-  (unless (every number? value)
-    (provider-fail "EMBEDDING_INVALID"
-                   "Embedding vector contains non-numeric values"))
-  (when (and dimensions (> dimensions 0) (not (= (length value) dimensions)))
-    (provider-fail "EMBEDDING_DIMENSION_MISMATCH"
-                   (format #f "Expected embedding dimension ~a, received ~a"
-                           dimensions (length value))))
-  value)
+  (let ((items (json-array->list value)))
+    (unless (pair? items)
+      (provider-fail "EMBEDDING_INVALID"
+                     "Embedding response did not contain a vector"))
+    (unless (every number? items)
+      (provider-fail "EMBEDDING_INVALID"
+                     "Embedding vector contains non-numeric values"))
+    (when (and dimensions (> dimensions 0) (not (= (length items) dimensions)))
+      (provider-fail "EMBEDDING_DIMENSION_MISMATCH"
+                     (format #f "Expected embedding dimension ~a, received ~a"
+                             dimensions (length items))))
+    items))
 
 (define (studio-validate-embedding-vector value dimensions)
   (validate-vector value dimensions))
+
+(define (studio-embedding-response-vector value)
+  (let* ((result (object-ref value "result"))
+         (data (json-array->list (or (object-ref result "data")
+                                    (object-ref value "data"))))
+         (first (and (pair? data) (car data))))
+    (cond ((object? first) (json-array->list (object-ref first "embedding")))
+          (else (json-array->list first)))))
 
 (define* (studio-embedding-with-profile profile text
                                         #:key (dimensions #f) (on-token #f))
@@ -596,22 +649,26 @@
                             `((timeout . ,(or (assoc-ref profile 'timeout_seconds) 60))
                               (connect_timeout . 15)))))
          (value (json-string->scm (cdr response)))
-         (data (object-ref value "data"))
-         (first (and (list? data) (pair? data) (car data)))
-         (vector (and first (object-ref first "embedding")))
+         (vector (studio-embedding-response-vector value))
          (actual-model (or (object-ref value "model")
                            (assoc-ref profile 'model_id) "")))
     `((model . ,actual-model)
       (dimensions . ,(length (validate-vector vector (or dimensions 0))))
       (vector . ,vector))))
 
-(define* (studio-discover-profile-models profile #:key (timeout 20))
+(define* (studio-discover-profile-models profile #:key (timeout 20) (local-models '()))
   (let ((protocol (profile-string profile 'protocol "openai-compatible"))
         (base (profile-string profile 'base_url ""))
         (api-key (profile-string profile 'api_key "")))
     (cond
      ((equal? protocol "fake")
       (list '(("id" . "fake") ("name" . "fake"))))
+     ((equal? protocol "sonicboom")
+      (map (lambda (entry)
+             `(("id" . ,(or (assoc-ref entry "id") ""))
+               ("name" . ,(or (assoc-ref entry "name")
+                              (assoc-ref entry "id") ""))))
+           local-models))
      ((equal? protocol "anthropic-messages")
       (provider-fail "MODEL_DISCOVERY_UNSUPPORTED"
                      "Anthropic model discovery is not supported; enter the model ID manually"))

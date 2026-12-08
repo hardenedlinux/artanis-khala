@@ -205,7 +205,8 @@ check(
     "settings-embedding-profile-independent",
     embedding_profile["api_key_configured"] is True
     and embedding_profile["api_key_masked"]
-    and "api_key" not in embedding_profile,
+    and "api_key" not in embedding_profile
+    and embedding_profile["custom_headers"] == {},
 )
 embedding_routed = json_request(
     "PUT",
@@ -1518,7 +1519,7 @@ body = json.dumps(
         "model": "fake",
         "context_before": "hello brave world",
         "instruction": "Continue.",
-        "max_tokens": 64,
+        "target_chars": 120,
     }
 ).encode()
 stream_request = urllib.request.Request(
@@ -1534,6 +1535,13 @@ with OPENER.open(stream_request, timeout=30) as response:
 check("continue-meta", "event: meta" in events)
 check("continue-tokens", "event: token" in events)
 check("continue-done", "event: done" in events)
+check("continue-target-chars-meta", '"target_chars":120' in events)
+status, _, _ = request(
+    "POST",
+    f"/studio/api/v1/workplaces/{workplace_id}/documents/{document_id}/ai/continue",
+    {"context_before": "hello", "target_chars": 49},
+)
+check("continue-target-chars-minimum", status == 400)
 unchanged = json_request(
     "GET", f"/studio/api/v1/workplaces/{workplace_id}/documents/{document_id}"
 )

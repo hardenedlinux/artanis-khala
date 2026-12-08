@@ -189,7 +189,12 @@ embedding_profile = next(
     item for item in settings["embedding_profiles"]
     if item["id"] == expected["embedding_profile_id"]
 )
+assert embedding_profile["base_url"] == "https://api.openai.com/v1", embedding_profile
+assert embedding_profile["model_id"] == "text-embedding-3-small", embedding_profile
 assert embedding_profile["dimensions"] == 1536, embedding_profile
+assert embedding_profile["batch_size"] == 16, embedding_profile
+assert embedding_profile["timeout_seconds"] == 30, embedding_profile
+assert embedding_profile["custom_headers"] == {}, embedding_profile
 assert embedding_profile["api_key_configured"] is True, embedding_profile
 assert settings["default_embedding_profile_id"] == embedding_profile["id"], settings
 print("ok studio-model-settings-survive-restart")
